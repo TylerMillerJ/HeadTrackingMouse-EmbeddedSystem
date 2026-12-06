@@ -36,7 +36,8 @@
       <ol class="steps">
         <li>Put the glasses on and sit how you normally sit.</li>
         <li>Keep your hand off the mouse until it finishes (about 80 seconds).</li>
-        <li>Follow the dot by turning your <b>head</b>, like pointing your nose at it.</li>
+        <li>Turn your <b>head</b> so your nose points at the dot. Don't just move your eyes: the glasses can only measure
+            how your head turns, not where your eyes look. Turn as far as feels comfortable for reaching that spot later.</li>
       </ol>
       <div class="buttons"><button id="beginBtn" class="primary">Begin calibration</button></div>
     </section>
@@ -53,28 +54,89 @@
       </div>
     </section>
 
+    <section id="checkCard" class="card" hidden>
+      <h2>Sensor check</h2>
+      <p class="hint">Shows what the glasses measure, live. The cursor is paused while this runs.
+         Turn your head left and right: the sideways number must change. Nod up and down: the up/down number must change.</p>
+      <div id="checkOut" class="readout">Not running.</div>
+      <div class="buttons">
+        <button id="checkBtn">Start sensor check</button>
+      </div>
+    </section>
+
     <section id="settingsCard" class="card" hidden>
       <h2>Settings on the device</h2>
-      <div class="grid">
-        <label>Smoothing (0 to 0.95)<input id="s_smoothing" type="number" step="0.05" min="0" max="0.95"></label>
-        <label>Jitter deadzone (degrees)<input id="s_deadzoneDeg" type="number" step="0.05" min="0" max="5"></label>
-        <label>Wake angle after resting (degrees)<input id="s_wakeDeg" type="number" step="0.5" min="0" max="30"></label>
-        <label>Rest after head is still for (s)<input id="s_restAfterS" type="number" step="0.1" min="0" max="30"></label>
-        <label>Snap back to calibration after resting for (s)<input id="s_resyncAfterS" type="number" step="0.5" min="0" max="300"></label>
-        <label class="check"><input id="f_abs" type="checkbox"> Snap back with an absolute move</label>
-        <label class="check"><input id="f_edge" type="checkbox"> Re-sync at screen edges</label>
-        <label class="check"><input id="f_bias" type="checkbox"> Auto gyro drift correction</label>
-        <label>Sensitivity value 1 (reserved)<input id="s_sens0" type="number" step="any"></label>
-        <label>Sensitivity value 2 (reserved)<input id="s_sens1" type="number" step="any"></label>
-        <label>Sensitivity value 3 (reserved)<input id="s_sens2" type="number" step="any"></label>
-        <label>Sensitivity value 4 (reserved)<input id="s_sens3" type="number" step="any"></label>
+      <p class="hint">Each setting says what higher and lower do, the allowed range, and the default.
+         Click <b>Save settings</b> to send them to the glasses and keep them after power-off.</p>
+      <div class="settings">
+        <label><span class="name">Head turn to reach the left edge (degrees)</span>
+          <input id="e_left" type="number" step="0.5" min="2" max="60">
+          <span class="desc">How far you turn your head from the screen center to put the cursor on the left edge.
+            Higher = slower cursor, more head turning. Lower = faster. Range 2 to 60. Calibration sets it to where you pointed for the left edge.</span></label>
+        <label><span class="name">Head turn to reach the right edge (degrees)</span>
+          <input id="e_right" type="number" step="0.5" min="2" max="60">
+          <span class="desc">Same for the right edge. Range 2 to 60. Set by calibration.</span></label>
+        <label><span class="name">Head tilt to reach the top edge (degrees)</span>
+          <input id="e_up" type="number" step="0.5" min="2" max="60">
+          <span class="desc">Same for the top edge. Range 2 to 60. Set by calibration.</span></label>
+        <label><span class="name">Head tilt to reach the bottom edge (degrees)</span>
+          <input id="e_down" type="number" step="0.5" min="2" max="60">
+          <span class="desc">Same for the bottom edge. Range 2 to 60. Set by calibration.</span></label>
+        <label><span class="name">Smoothing</span>
+          <input id="s_smoothing" type="number" step="0.05" min="0" max="0.95">
+          <span class="desc">Filters out shaking. Higher = steadier cursor but it trails your head a little. Lower = quicker but shakier.
+            Range 0 (off) to 0.95. Calibration picks the value that best removes the shake from your smooth movements.</span></label>
+        <label><span class="name">Jitter deadzone (degrees)</span>
+          <input id="s_deadzoneDeg" type="number" step="0.05" min="0" max="5">
+          <span class="desc">Head movements smaller than this are ignored. Higher = cursor holds still better, but small aiming moves are lost.
+            Lower = more precise, more jitter. Range 0 to 5. Calibration sets it just above how much your head shakes when you hold still.</span></label>
+        <label><span class="name">Head speed that counts as moving (degrees per second)</span>
+          <input id="s_motionDps" type="number" step="0.5" min="1" max="60">
+          <span class="desc">Below this speed your head counts as still (used for the pause below). Higher = small movements count as still.
+            Lower = small movements count as moving. Range 1 to 60. Calibration sets it just above your speed while holding still.</span></label>
+        <label><span class="name">Pause after the head stops (seconds)</span>
+          <input id="s_restAfterS" type="number" step="0.1" min="0" max="30">
+          <span class="desc">When your head has been still this long, the glasses stop moving the cursor, so your normal mouse can be used.
+            Higher = waits longer before letting go. Range 0 to 30. Default 1.</span></label>
+        <label><span class="name">Head turn needed to start again (degrees)</span>
+          <input id="s_wakeDeg" type="number" step="0.5" min="0" max="30">
+          <span class="desc">After the pause, the cursor only moves again once you turn your head this far. Higher = small head movements
+            don't disturb your normal mouse. Lower = starts more easily. Range 0 to 30. Calibration sets it from your shake while holding still.</span></label>
+        <label><span class="name">Jump back to where you point after (seconds)</span>
+          <input id="s_resyncAfterS" type="number" step="0.5" min="0" max="300">
+          <span class="desc">If the pause lasted at least this long, the next head turn puts the cursor exactly where your head points
+            (this undoes moves made with the normal mouse). Higher = jumps less often. Range 0 to 300. Default 5.</span></label>
+        <label class="check"><input id="f_abs" type="checkbox"><span><span class="name">Allow the jump back</span>
+          <span class="desc">Off = never jump; the head only moves the cursor from wherever it is. Turned off automatically if your computer ignored the jump in the calibration test.</span></span></label>
+        <label class="check"><input id="f_edge" type="checkbox"><span><span class="name">Line up at screen edges</span>
+          <span class="desc">When you point past an edge, the cursor is pushed against that edge so the glasses know where it is again. Default on.</span></span></label>
+        <label class="check"><input id="f_bias" type="checkbox"><span><span class="name">Automatic drift correction</span>
+          <span class="desc">Re-measures the gyro offset whenever your head is completely still, which slows sideways drift. Default on.</span></span></label>
       </div>
       <p id="calInfo" class="hint"></p>
       <div class="buttons">
         <button id="applyBtn" class="primary">Save settings</button>
-        <button id="recenterBtn">Recenter (look at screen center first)</button>
+        <button id="recenterBtn">Recenter (look at the screen center, then click)</button>
         <button id="resetBtn">Reset to defaults</button>
       </div>
+    </section>
+
+    <section id="securityCard" class="card" hidden>
+      <h2>Pairing PIN and updates</h2>
+      <p class="hint">A computer must type this 6-digit PIN once when it pairs with HeadMouse. Without pairing, nobody can
+         change the settings. The default PIN is 123456; change it here. Computers that are already paired stay paired.</p>
+      <div class="settings">
+        <label><span class="name">New PIN (6 digits)</span>
+          <input id="pinInput" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="123456">
+          <span class="desc">The glasses restart after the change, so this page disconnects. Click Connect again afterwards.</span></label>
+      </div>
+      <div class="buttons">
+        <button id="pinBtn" class="primary">Set PIN</button>
+        <button id="forgetBtn">Forget all paired computers</button>
+        <button id="dfuBtn">Turn on Bluetooth update mode</button>
+      </div>
+      <p class="hint">"Forget all paired computers": every computer (this one too) has to pair again with the PIN.
+         "Bluetooth update mode": the glasses restart with the firmware update service on, for that one start only. See the README.</p>
     </section>
 
     <p id="log" class="log"></p>

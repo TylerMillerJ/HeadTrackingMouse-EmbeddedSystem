@@ -78,11 +78,40 @@ export function headAngles(q, fwd) {
 }
 
 // ---------------------------------------------------------------- the 3D ray model
+// Each direction has its own gain, because people turn further to one side than the other.
+// gainX is used when yaw >= 0, gainXNeg when yaw < 0 (same for pitch). Same as the firmware.
 export function modelPoint(m, yaw, pitch) {
   const LIM = 1.4;
-  const ax = Math.max(-LIM, Math.min(LIM, m.gainX * yaw));
-  const ay = Math.max(-LIM, Math.min(LIM, m.gainY * pitch));
+  const gx = yaw >= 0 ? m.gainX : m.gainXNeg;
+  const gy = pitch >= 0 ? m.gainY : m.gainYNeg;
+  const ax = Math.max(-LIM, Math.min(LIM, gx * yaw));
+  const ay = Math.max(-LIM, Math.min(LIM, gy * pitch));
   return { x: m.dist * Math.tan(ax), y: (m.dist * Math.tan(ay)) / Math.cos(ax) };
+}
+
+// Head turn (degrees) from the center to each screen edge for a model.
+export function edgesFromModel(m, screenW, screenH) {
+  const hx = Math.atan(screenW / 2 / m.dist) / DEG, hy = Math.atan(screenH / 2 / m.dist) / DEG;
+  const posIsRight = m.gainX > 0, posIsDown = m.gainY > 0;
+  return {
+    left: hx / Math.abs(posIsRight ? m.gainXNeg : m.gainX),
+    right: hx / Math.abs(posIsRight ? m.gainX : m.gainXNeg),
+    up: hy / Math.abs(posIsDown ? m.gainYNeg : m.gainY),
+    down: hy / Math.abs(posIsDown ? m.gainY : m.gainYNeg),
+  };
+}
+
+// Inverse of edgesFromModel: new gains (signs kept from m) for wanted edge angles in degrees.
+export function gainsFromEdges(m, screenW, screenH, e) {
+  const hx = Math.atan(screenW / 2 / m.dist), hy = Math.atan(screenH / 2 / m.dist);
+  const posIsRight = m.gainX > 0, posIsDown = m.gainY > 0;
+  const sx = Math.sign(m.gainX) || 1, sy = Math.sign(m.gainY) || -1;
+  return {
+    gainX: sx * hx / ((posIsRight ? e.right : e.left) * DEG),
+    gainXNeg: sx * hx / ((posIsRight ? e.left : e.right) * DEG),
+    gainY: sy * hy / ((posIsDown ? e.down : e.up) * DEG),
+    gainYNeg: sy * hy / ((posIsDown ? e.up : e.down) * DEG),
+  };
 }
 
 // ---------------------------------------------------------------- data helpers
@@ -166,122 +195,242 @@ export function anglesOverTime(samples, segments, fwd, skip = 900) {
   return { angles: out, pitch0 };
 }
 
-// ---------------------------------------------------------------- step 3: fit dist, gainX, gainY
-// Pairs of (head angles, target point). Holds use their settled part; tracking runs are shifted
-// by the user's reaction lag.
-function buildPairs(angles, segments, lagMs, skipHold = 900, skipTrack = 700) {
-  const pairs = [];
+// ---------------------------------------------------------------- small statistics helpers
+const mean = (a) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+const median = (a) => { const b = [...a].sort((x, y) => x - y); return b.length ? b[Math.floor(b.length / 2)] : NaN; };
+const quantile = (a, q) => { const b = [...a].sort((x, y) => x - y); return b.length ? b[Math.min(b.length - 1, Math.floor(q * b.length))] : NaN; };
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// Linear interpolation of the angle trace at time t.
+function makeSampler(angles) {
   let j = 0;
-  const at = (t) => {
-    // linear interpolation of angles at time t (angles sorted by t)
+  return (t) => {
     while (j > 0 && angles[j].t > t) j--;
     while (j < angles.length - 2 && angles[j + 1].t <= t) j++;
     const a = angles[j], b = angles[Math.min(j + 1, angles.length - 1)];
     if (b.t === a.t) return a;
-    const k = Math.max(0, Math.min(1, (t - a.t) / (b.t - a.t)));
+    const k = clamp((t - a.t) / (b.t - a.t), 0, 1);
     return { yaw: a.yaw + k * (b.yaw - a.yaw), pitch: a.pitch + k * (b.pitch - a.pitch) };
   };
+}
+
+// Exponential smoothing exactly like the firmware: s = a*s + (1-a)*x, at 100 Hz.
+function ema(xs, a) {
+  const out = new Array(xs.length);
+  let v = xs[0];
+  for (let i = 0; i < xs.length; i++) { v = a * v + (1 - a) * xs[i]; out[i] = v; }
+  return out;
+}
+
+// Centered moving average (no lag): the movement you meant, without the shake on top.
+function centeredAverage(xs, half) {
+  const out = new Array(xs.length);
+  for (let i = 0; i < xs.length; i++) {
+    let sum = 0, n = 0;
+    for (let k = Math.max(0, i - half); k <= Math.min(xs.length - 1, i + half); k++) { sum += xs[k]; n++; }
+    out[i] = sum / n;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- step 3: your edges
+// The edge you believe in = the median head angle over the settled part of all 3 reps.
+function learnEdges(angles, segments, skip) {
+  const vals = { center: [[], []], left: [], right: [], top: [], bottom: [] };
   for (const seg of segments) {
-    if (seg.kind === 'hold') {
-      for (const s of angles) {
-        if (s.t < seg.t0 + skipHold || s.t >= seg.t1) continue;
-        const p = seg.target(s.t);
-        pairs.push({ yaw: s.yaw, pitch: s.pitch, x: p.x, y: p.y, kind: 'hold' });
-      }
-    } else if (seg.kind === 'track') {
-      for (let t = seg.t0 + skipTrack; t < seg.t1; t += 10) {
-        const p = seg.target(t);
-        const a = at(t + lagMs);
-        pairs.push({ yaw: a.yaw, pitch: a.pitch, x: p.x, y: p.y, kind: 'track' });
-      }
+    if (seg.kind !== 'hold' || seg.rep == null) continue;
+    const s = angles.filter((a) => a.t >= seg.t0 + skip && a.t < seg.t1);
+    if (seg.name === 'left' || seg.name === 'right') vals[seg.name].push(...s.map((a) => a.yaw));
+    if (seg.name === 'top' || seg.name === 'bottom') vals[seg.name].push(...s.map((a) => a.pitch));
+  }
+  const e = { left: median(vals.left), right: median(vals.right), top: median(vals.top), bottom: median(vals.bottom) };
+  for (const k of ['left', 'right', 'top', 'bottom']) {
+    if (!isFinite(e[k])) throw new Error(`No data for the ${k} edge. Check the Bluetooth connection and try again.`);
+  }
+  const tooSmall = [];
+  if (Math.abs(e.left) < 2 * DEG) tooSmall.push('left');
+  if (Math.abs(e.right) < 2 * DEG) tooSmall.push('right');
+  if (Math.abs(e.top) < 2 * DEG) tooSmall.push('top');
+  if (Math.abs(e.bottom) < 2 * DEG) tooSmall.push('bottom');
+  if (tooSmall.length) {
+    throw new Error(`Your head turned less than 2° toward the ${tooSmall.join(', ')} edge. The glasses only measure head turning, so point your nose at each dot and try again.`);
+  }
+  if (Math.sign(e.left) === Math.sign(e.right) || Math.sign(e.top) === Math.sign(e.bottom)) {
+    throw new Error('Left and right (or top and bottom) came out on the same side. Try again and point your nose at each dot.');
+  }
+  return e;
+}
+
+// Gains that put each of your edge angles exactly on that screen edge (the dots' positions).
+function gainsForDist(edges, targets, dist) {
+  const g = (x, ang) => Math.atan(x / dist) / ang;
+  const gR = g(targets.right, edges.right), gL = g(targets.left, edges.left);
+  const gT = g(targets.top, edges.top), gB = g(targets.bottom, edges.bottom);
+  return {
+    dist,
+    gainX: edges.right > 0 ? gR : gL, gainXNeg: edges.right > 0 ? gL : gR,
+    gainY: edges.bottom > 0 ? gB : gT, gainYNeg: edges.bottom > 0 ? gT : gB,
+  };
+}
+
+// ---------------------------------------------------------------- step 4: distance (curve shape)
+// Your edges fix where the screen ends. The distance sets how the cursor speeds up toward the
+// edges (the tan() curve). It is picked so the circle and sweeps match best.
+function trackPairs(angles, segments, lagMs, skip = 700) {
+  const at = makeSampler(angles);
+  const pairs = [];
+  for (const seg of segments) {
+    if (seg.kind !== 'track') continue;
+    for (let t = seg.t0 + skip; t < seg.t1; t += 10) {
+      const p = seg.target(t);
+      const a = at(t + lagMs);
+      pairs.push({ yaw: a.yaw, pitch: a.pitch, x: p.x, y: p.y });
     }
   }
   return pairs;
 }
 
-// For a fixed dist, gains have a closed-form least-squares solution after taking atan().
-function fitGains(pairs, dist) {
-  let sxy = 0, sxx = 0;
-  for (const p of pairs) { sxy += Math.atan(p.x / dist) * p.yaw; sxx += p.yaw * p.yaw; }
-  const gainX = sxx > 0 ? sxy / sxx : 1;
-  let syy = 0, spp = 0;
-  for (const p of pairs) {
-    const c = Math.cos(gainX * p.yaw);
-    syy += Math.atan((p.y * c) / dist) * p.pitch;
-    spp += p.pitch * p.pitch;
-  }
-  const gainY = spp > 0 ? syy / spp : 1;
-  return { gainX, gainY };
-}
-
-function errors(pairs, m) {
+function rmsError(pairs, m) {
   let sum = 0;
-  const byKind = { hold: [0, 0], track: [0, 0] };
   for (const p of pairs) {
     const q = modelPoint(m, p.yaw, p.pitch);
-    const e2 = (q.x - p.x) ** 2 + (q.y - p.y) ** 2;
-    sum += e2;
-    byKind[p.kind][0] += e2;
-    byKind[p.kind][1]++;
+    sum += (q.x - p.x) ** 2 + (q.y - p.y) ** 2;
   }
-  const rms = (k) => (byKind[k][1] ? Math.sqrt(byKind[k][0] / byKind[k][1]) : NaN);
-  return { sse: sum, rms: Math.sqrt(sum / Math.max(1, pairs.length)), holdRms: rms('hold'), trackRms: rms('track') };
+  return Math.sqrt(sum / Math.max(1, pairs.length));
 }
 
-function bestForPairs(pairs, screenW) {
-  // dist is weakly determined when the head turns are small, so a soft prior keeps it near one
-  // screen width (a typical viewing distance). The tracking runs are what pin it down.
-  const d0 = screenW;
-  const priorWeight = pairs.length * 20 ** 2;
+function bestDist(pairs, edges, targets, screenW) {
   let best = null;
-  for (let i = 0; i <= 80; i++) {
-    const dist = screenW * 0.3 * Math.pow(5 / 0.3, i / 80);
-    const g = fitGains(pairs, dist);
-    const m = { dist, ...g };
-    const e = errors(pairs, m);
-    const score = e.sse + priorWeight * Math.log2(dist / d0) ** 2;
-    if (!best || score < best.score) best = { score, model: m, err: e };
+  for (let i = 0; i <= 60; i++) {
+    const dist = screenW * 0.5 * Math.pow(3 / 0.5, i / 60);
+    const m = gainsForDist(edges, targets, dist);
+    // soft preference for one screen width when the data can't tell
+    const score = rmsError(pairs, m) + 15 * Math.log2(dist / screenW) ** 2;
+    if (!best || score < best.score) best = { score, m };
   }
-  return best;
+  return best.m;
 }
 
+// ---------------------------------------------------------------- step 5: how you move smoothly
+// For the circle and sweeps: the shake on top of your movement, your speed, and the smoothing
+// that best removes the shake without adding too much delay.
+function learnSmoothMotion(angles, segments) {
+  const at = makeSampler(angles);
+  let best = null;
+  const traces = [];
+  for (const seg of segments) {
+    if (seg.kind !== 'track') continue;
+    const yaw = [], pitch = [];
+    for (let t = seg.t0 + 700; t < seg.t1; t += 10) { const a = at(t); yaw.push(a.yaw); pitch.push(a.pitch); }
+    if (yaw.length > 60) traces.push({ yaw, pitch, refYaw: centeredAverage(yaw, 12), refPitch: centeredAverage(pitch, 12) });
+  }
+  if (!traces.length) return { smoothing: 0.75, moveJitterDeg: NaN, speedLowDps: NaN, speedHighDps: NaN };
+
+  const jit = [], speeds = [];
+  for (const tr of traces) {
+    for (let i = 0; i < tr.yaw.length; i++) jit.push(Math.hypot(tr.yaw[i] - tr.refYaw[i], tr.pitch[i] - tr.refPitch[i]));
+    for (let i = 1; i < tr.yaw.length; i++) {
+      speeds.push(Math.hypot(tr.refYaw[i] - tr.refYaw[i - 1], tr.refPitch[i] - tr.refPitch[i - 1]) / 0.01 / DEG);
+    }
+  }
+  for (let a = 0; a <= 0.951; a += 0.05) {
+    let sum = 0, n = 0;
+    for (const tr of traces) {
+      const fy = ema(tr.yaw, a), fp = ema(tr.pitch, a);
+      for (let i = 30; i < fy.length; i++) { sum += (fy[i] - tr.refYaw[i]) ** 2 + (fp[i] - tr.refPitch[i]) ** 2; n++; }
+    }
+    const err = Math.sqrt(sum / n);
+    if (!best || err < best.err) best = { a, err };
+  }
+  return {
+    smoothing: clamp(Math.round(best.a * 100) / 100, 0, 0.95),
+    moveJitterDeg: Math.sqrt(mean(jit.map((v) => v * v))) / DEG,
+    speedLowDps: quantile(speeds, 0.1),
+    speedHighDps: quantile(speeds, 0.9),
+  };
+}
+
+// ---------------------------------------------------------------- step 6: how still "still" is for you
+// For every dot you held: how much the head still moves (after the given smoothing), and how fast.
+function learnStillness(angles, samples, segments, smoothing, skip) {
+  const dev = [], devRaw = [], speed = [];
+  for (const seg of segments) {
+    if (seg.kind !== 'hold') continue;
+    const s = angles.filter((a) => a.t >= seg.t0 + skip && a.t < seg.t1);
+    if (s.length < 20) continue;
+    // remove slow drift inside the hold with a straight-line fit, keep the shake
+    const detrend = (vals) => {
+      const ts = s.map((a) => a.t), mt = mean(ts), mv = mean(vals);
+      let num = 0, den = 0;
+      for (let i = 0; i < vals.length; i++) { num += (ts[i] - mt) * (vals[i] - mv); den += (ts[i] - mt) ** 2; }
+      const k = den ? num / den : 0;
+      return vals.map((v, i) => v - mv - k * (ts[i] - mt));
+    };
+    const y = detrend(s.map((a) => a.yaw)), p = detrend(s.map((a) => a.pitch));
+    const fy = ema(y, smoothing), fp = ema(p, smoothing);
+    for (let i = 10; i < y.length; i++) {
+      dev.push(Math.abs(fy[i]), Math.abs(fp[i]));
+      devRaw.push(Math.hypot(y[i], p[i]));
+    }
+    for (const x of samples) if (x.t >= seg.t0 + skip && x.t < seg.t1 && x.g) speed.push(Math.hypot(x.g[0], x.g[1], x.g[2]));
+  }
+  const stillJitterDeg = Math.sqrt(mean(devRaw.map((v) => v * v))) / DEG;
+  // Deadzone: 98% of your smoothed "still" shake stays inside it, so holding still doesn't move the cursor.
+  const deadzoneDeg = clamp(quantile(dev, 0.98) / DEG, 0.05, 3);
+  // Head speed that counts as moving: a bit above the fastest 2% of your "still" speed.
+  const stillSpeed98 = speed.length ? quantile(speed, 0.98) : 3;
+  const motionDps = clamp(1.3 * stillSpeed98, 2, 20);
+  // Turn needed to restart after a pause: well above your shake while holding still.
+  const wakeDeg = clamp(3 * quantile(devRaw, 0.98) / DEG, 0.5, 10);
+  return { stillJitterDeg, deadzoneDeg, motionDps, stillSpeed98, wakeDeg };
+}
+
+// ---------------------------------------------------------------- everything together
 export function fitModel(samples, segments, screenW, screenH) {
+  const SKIP = 900;
   samples = [...samples].sort((a, b) => a.t - b.t);
-  const { fwd, nodAngleDeg } = findForward(samples, segments);
-  const { angles, pitch0 } = anglesOverTime(samples, segments, fwd);
+  const { fwd, nodAngleDeg } = findForward(samples, segments, SKIP);
+  const { angles, pitch0 } = anglesOverTime(samples, segments, fwd, SKIP);
+
+  const edges = learnEdges(angles, segments, SKIP);
+  const tgt = (name) => segments.find((s) => s.kind === 'hold' && s.name === name).target(0);
+  const targets = { left: tgt('left').x, right: tgt('right').x, top: tgt('top').y, bottom: tgt('bottom').y };
 
   // Reaction lag for the tracking runs: try 0..500 ms, keep the best.
-  let bestLag = 0, bestLagErr = Infinity;
+  let lagMs = 0, lagErr = Infinity;
   for (let lag = 0; lag <= 500; lag += 25) {
-    const pairs = buildPairs(angles, segments, lag).filter((p) => p.kind === 'track');
-    if (pairs.length === 0) break;
-    const r = bestForPairs(pairs, screenW).err.rms;
-    if (r < bestLagErr) { bestLagErr = r; bestLag = lag; }
+    const pairs = trackPairs(angles, segments, lag);
+    if (!pairs.length) break;
+    const r = rmsError(pairs, bestDist(pairs, edges, targets, screenW));
+    if (r < lagErr) { lagErr = r; lagMs = lag; }
   }
-  const pairs = buildPairs(angles, segments, bestLag);
-  const best = bestForPairs(pairs, screenW);
+  const pairs = trackPairs(angles, segments, lagMs);
+  const model = pairs.length ? bestDist(pairs, edges, targets, screenW) : gainsForDist(edges, targets, screenW);
 
-  // Head turn range seen at the borders (for the report).
-  const yawRange = Math.max(...angles.map((a) => Math.abs(a.yaw))) / DEG;
-  const pitchRange = Math.max(...angles.map((a) => Math.abs(a.pitch))) / DEG;
+  const motion = learnSmoothMotion(angles, segments);
+  const still = learnStillness(angles, samples, segments, motion.smoothing, SKIP);
+
+  // Error on the held dots, for the report.
+  const holdPairs = [];
+  for (const seg of segments) {
+    if (seg.kind !== 'hold') continue;
+    for (const a of angles) if (a.t >= seg.t0 + SKIP && a.t < seg.t1) { const p = seg.target(a.t); holdPairs.push({ yaw: a.yaw, pitch: a.pitch, x: p.x, y: p.y, kind: 'hold' }); }
+  }
 
   return {
-    fwd,
-    pitch0,
-    dist: best.model.dist,
-    gainX: best.model.gainX,
-    gainY: best.model.gainY,
-    lagMs: bestLag,
+    fwd, pitch0, ...model, lagMs,
+    learned: {
+      edgesDeg: { left: Math.abs(edges.left) / DEG, right: Math.abs(edges.right) / DEG, top: Math.abs(edges.top) / DEG, bottom: Math.abs(edges.bottom) / DEG },
+      ...motion,
+      ...still,
+    },
     report: {
       nodAngleDeg,
-      yawRangeDeg: yawRange,
-      pitchRangeDeg: pitchRange,
-      holdRmsPx: best.err.holdRms,
-      trackRmsPx: best.err.trackRms,
-      distInScreenWidths: best.model.dist / screenW,
-      screenW,
-      screenH,
+      holdRmsPx: rmsError(holdPairs, model),
+      trackRmsPx: rmsError(pairs, model),
+      distInScreenWidths: model.dist / screenW,
+      screenW, screenH,
     },
-    pairs,
+    pairs: [...holdPairs, ...pairs.map((p) => ({ ...p, kind: 'track' }))],
   };
 }

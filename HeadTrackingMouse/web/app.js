@@ -1,19 +1,21 @@
 // HeadMouse calibration page. Runs in Chrome or Edge (Web Bluetooth). No server, no accounts.
-import { fitModel, headAngles, modelPoint, wrapPi, DEG } from './fit.js';
+import { fitModel, headAngles, modelPoint, wrapPi, DEG, edgesFromModel, gainsFromEdges } from './fit.js';
 
 // ---------------------------------------------------------------- BLE protocol (matches firmware)
 const uuid = (n) => `6e4002${n.toString(16).padStart(2, '0')}-8a3c-4f2b-9d4e-48b1c0a1f001`;
 const SVC = uuid(0x00), CTRL = uuid(0x01), STREAM = uuid(0x02), PARAMS = uuid(0x03), STATUS = uuid(0x04);
-const CMD = { ENTER: 1, EXIT: 2, SAVE: 3, RESET: 4, BIAS: 5, RECENTER: 6, TEST_REL: 7, TEST_ABS: 8 };
+const CMD = { ENTER: 1, EXIT: 2, SAVE: 3, RESET: 4, BIAS: 5, RECENTER: 6, TEST_REL: 7, TEST_ABS: 8, DFU_ONCE: 9, SET_PIN: 10, FORGET: 11 };
 const FLAG = { CALIBRATED: 1, ABS: 2, EDGE: 4, BIAS: 8 };
-const PARAMS_VERSION = 2;
+const PARAMS_VERSION = 3;
 const PARAMS_SIZE = 92;
+// Newest firmware version. Keep equal to FW_MAJOR/FW_MINOR in HeadMouse.ino.
+const LATEST_FIRMWARE = [2, 2];
 
-// Float fields in struct order. fwd and gyroBias are 3 floats, sens is 4.
+// Float fields in struct order. fwd and gyroBias are 3 floats.
 const FLOAT_FIELDS = [
   ['fwd', 3], ['pitch0', 1], ['dist', 1], ['gainX', 1], ['gainY', 1], ['screenW', 1], ['screenH', 1],
   ['pxPerCount', 1], ['gyroBias', 3], ['smoothing', 1], ['deadzoneDeg', 1], ['wakeDeg', 1],
-  ['restAfterS', 1], ['resyncAfterS', 1], ['sens', 4],
+  ['restAfterS', 1], ['resyncAfterS', 1], ['gainXNeg', 1], ['gainYNeg', 1], ['motionDps', 1], ['spare', 1],
 ];
 
 function unpackParams(dv) {
@@ -60,6 +62,8 @@ function showConnected(on) {
   $('disconnectBtn').hidden = !on;
   $('calCard').hidden = !on;
   $('settingsCard').hidden = !on;
+  $('checkCard').hidden = !on;
+  $('securityCard').hidden = !on;
   if (!on) $('resultCard').hidden = true;
 }
 
@@ -89,9 +93,16 @@ async function connect() {
       const b = await (await server.getPrimaryService('battery_service')).getCharacteristic('battery_level');
       battery = ` Battery ${(await b.readValue()).getUint8(0)}%.`;
     } catch { /* battery service is optional */ }
-    setStatus('on', `Connected to ${device.name || 'HeadMouse'}.${battery}`);
+    const fw = dev.st.fw;
+    const old = fw[0] < LATEST_FIRMWARE[0] || (fw[0] === LATEST_FIRMWARE[0] && fw[1] < LATEST_FIRMWARE[1]);
+    setStatus('on', `Connected to ${device.name || 'HeadMouse'}. Firmware ${fw.join('.')}.${battery}` +
+      (old ? ` Firmware update available (newest is ${LATEST_FIRMWARE.join('.')}); see the README.` : ''));
     showConnected(true);
     updateCalState();
+    if (old) {
+      $('calCard').hidden = $('settingsCard').hidden = $('checkCard').hidden = $('securityCard').hidden = true;
+      log('This page needs firmware 2.2. Run the update command, then connect again.');
+    }
   } catch (err) {
     setStatus('off', 'Not connected. Click Connect and pick HeadMouse.');
     if (err.name !== 'NotFoundError') log(`Connect failed: ${err.message}`);
@@ -105,7 +116,9 @@ function onDisconnected() {
 }
 
 function parseStatus(dv) {
-  return { mode: dv.getUint8(0), flags: dv.getUint8(1), saveResult: dv.getUint8(2), biasCount: dv.getUint8(3) };
+  // Firmware 2.0 sent 4 bytes (no version); 2.1 and later send the version in bytes 4-5.
+  const fw = dv.byteLength >= 6 ? [dv.getUint8(4), dv.getUint8(5)] : [2, 0];
+  return { mode: dv.getUint8(0), flags: dv.getUint8(1), saveResult: dv.getUint8(2), biasCount: dv.getUint8(3), fw };
 }
 
 async function command(...bytes) {
@@ -145,18 +158,24 @@ function updateCalState() {
     ? 'This device is calibrated. Run it again if you change screens or seating position.'
     : 'This device is not calibrated yet.';
   $('calInfo').textContent = cal
-    ? `Calibration: distance ${(p.dist / p.screenW).toFixed(2)} screen widths, gains ${p.gainX.toFixed(2)} / ${p.gainY.toFixed(2)}, ` +
+    ? `Calibration: distance ${(p.dist / p.screenW).toFixed(2)} screen widths, ` +
       `screen ${p.screenW}x${p.screenH}, ${p.pxPerCount.toFixed(2)} px per mouse count.`
     : '';
 }
 
 // ---------------------------------------------------------------- settings card
-const NUM_FIELDS = ['smoothing', 'deadzoneDeg', 'wakeDeg', 'restAfterS', 'resyncAfterS'];
+const NUM_FIELDS = ['smoothing', 'deadzoneDeg', 'motionDps', 'wakeDeg', 'restAfterS', 'resyncAfterS'];
+const EDGE_FIELDS = ['left', 'right', 'up', 'down'];
 
 function fillSettings() {
   const p = dev.p;
   for (const f of NUM_FIELDS) $('s_' + f).value = +p[f].toFixed(3);
-  for (let i = 0; i < 4; i++) $('s_sens' + i).value = p.sens[i];
+  const cal = !!(p.flags & FLAG.CALIBRATED);
+  const e = edgesFromModel(p, p.screenW, p.screenH);
+  for (const k of EDGE_FIELDS) {
+    $('e_' + k).value = cal ? +e[k].toFixed(1) : '';
+    $('e_' + k).disabled = !cal;
+  }
   $('f_abs').checked = !!(p.flags & FLAG.ABS);
   $('f_edge').checked = !!(p.flags & FLAG.EDGE);
   $('f_bias').checked = !!(p.flags & FLAG.BIAS);
@@ -166,7 +185,11 @@ function fillSettings() {
 function settingsFromForm(p) {
   const q = structuredClone(p);
   for (const f of NUM_FIELDS) q[f] = parseFloat($('s_' + f).value);
-  q.sens = [0, 1, 2, 3].map((i) => parseFloat($('s_sens' + i).value) || 0);
+  if (p.flags & FLAG.CALIBRATED) {
+    const e = {};
+    for (const k of EDGE_FIELDS) e[k] = Math.min(60, Math.max(2, parseFloat($('e_' + k).value) || 15));
+    Object.assign(q, gainsFromEdges(p, p.screenW, p.screenH, e));
+  }
   q.flags = (p.flags & FLAG.CALIBRATED) |
     ($('f_abs').checked ? FLAG.ABS : 0) | ($('f_edge').checked ? FLAG.EDGE : 0) | ($('f_bias').checked ? FLAG.BIAS : 0);
   return q;
@@ -249,7 +272,9 @@ async function cursorTest() {
   result.pxPerCount = (small + big) / 2;
   if (Math.abs(small - big) / Math.max(small, big) > 0.2) {
     result.warning = 'Pointer acceleration looks turned on (small and large moves were scaled differently). ' +
-      'Turn it off for best results: Windows "Enhance pointer precision", macOS "Pointer acceleration".';
+      'Turn it off for best results. Linux GNOME: Settings > Mouse & Touchpad > Mouse Acceleration off. ' +
+      'Linux KDE: System Settings > Mouse > Acceleration profile: Flat. Windows: uncheck "Enhance pointer precision". ' +
+      'macOS: turn off "Pointer acceleration". Then calibrate again.';
   }
   return result;
 }
@@ -263,20 +288,20 @@ function buildSequence(W, H) {
   const hold = (name, x, y, dur, rep, prompt) => steps.push({ kind: 'hold', name, rep, dur, pos: () => ({ x, y }), prompt });
   const track = (name, dur, pos, prompt) => steps.push({ kind: 'track', name, dur, pos, prompt });
 
-  steps.push({ kind: 'still', name: 'still', dur: 3500, pos: () => ({ x: 0, y: 0 }), prompt: 'Look at the dot and hold your head still.' });
+  steps.push({ kind: 'still', name: 'still', dur: 3500, pos: () => ({ x: 0, y: 0 }), prompt: 'Point your nose at the dot and hold your head still.' });
   for (let r = 0; r < 3; r++) {
     const tag = `Round ${r + 1} of 3. `;
-    hold('center', 0, 0, 2000, r, tag + 'Point your head at the dot.');
-    hold('left', -W / 2 + m, 0, 2000, r, tag + 'Left edge.');
-    hold('right', W / 2 - m, 0, 2000, r, tag + 'Right edge.');
-    hold('top', 0, -H / 2 + m, 2000, r, tag + 'Top edge.');
-    hold('bottom', 0, H / 2 - m, 2000, r, tag + 'Bottom edge.');
+    hold('center', 0, 0, 2000, r, tag + 'Turn your head so your nose points at the dot.');
+    hold('left', -W / 2 + m, 0, 2000, r, tag + 'Turn your head: nose to the left edge.');
+    hold('right', W / 2 - m, 0, 2000, r, tag + 'Turn your head: nose to the right edge.');
+    hold('top', 0, -H / 2 + m, 2000, r, tag + 'Tilt your head: nose to the top edge.');
+    hold('bottom', 0, H / 2 - m, 2000, r, tag + 'Tilt your head: nose to the bottom edge.');
   }
   hold('center', 0, 0, 1500, null, 'Center.');
 
   const rx = 0.42 * W, ry = 0.40 * H;
-  hold('lead', rx, 0, 1500, null, 'Follow the dot around the circle.');
-  track('circle', 10000, (k) => ({ x: rx * Math.cos(2 * Math.PI * k), y: ry * Math.sin(2 * Math.PI * k) }), 'Follow the dot around the circle.');
+  hold('lead', rx, 0, 1500, null, 'Follow the dot with your nose around the circle.');
+  track('circle', 10000, (k) => ({ x: rx * Math.cos(2 * Math.PI * k), y: ry * Math.sin(2 * Math.PI * k) }), 'Follow the dot with your nose around the circle.');
   hold('center', 0, 0, 1500, null, 'Center.');
 
   const x0 = -0.46 * W, x1 = 0.46 * W;
@@ -302,7 +327,23 @@ const run = {
 };
 let lastResult = null;  // { fit, cursor }
 
+// Bluetooth delivers samples in bunches, so the time a sample arrives is uneven. The device's own
+// clock is even. Convert device time to page time using the typical offset between the two.
+function toPageClock(samples) {
+  let wrap = 0, prev = samples[0].devT;
+  for (const s of samples) {
+    if (s.devT < prev - 30000) wrap += 65536;
+    prev = s.devT;
+    s.devMs = s.devT + wrap;
+  }
+  const offsets = samples.map((s) => s.pageT - s.devMs).sort((a, b) => a - b);
+  // Arrival is never earlier than sending, so a low quantile of the offset is close to the true one.
+  const offset = offsets[Math.floor(offsets.length * 0.1)];
+  for (const s of samples) s.t = s.devMs + offset;
+}
+
 async function runCalibration() {
+  if (checking) await toggleCheck();
   run.active = true;
   run.aborted = null;
   $('resultCard').hidden = true;
@@ -314,7 +355,8 @@ async function runCalibration() {
 
     streamListener = (dv) => {
       const q = [dv.getInt16(2, true), dv.getInt16(4, true), dv.getInt16(6, true), dv.getInt16(8, true)].map((v) => v / 32767);
-      samples.push({ t: performance.now(), q });
+      const g = [dv.getInt16(10, true), dv.getInt16(12, true), dv.getInt16(14, true)].map((v) => v / 10);
+      samples.push({ pageT: performance.now(), devT: dv.getUint16(0, true), q, g });
     };
 
     const W = stage.W, H = stage.H;
@@ -353,8 +395,10 @@ async function runCalibration() {
     await sleep(50);
 
     if (samples.length < 1000) throw new Error(`Only ${samples.length} samples arrived. The Bluetooth link may be too slow or dropped data. Try again closer to the computer.`);
+    toPageClock(samples);
     const fit = fitModel(samples, segments, W, H);
     lastResult = { fit, cursor, W, H };
+    await command(CMD.EXIT);  // the cursor works again (with the old calibration) until you save
     await exitFullscreen();
     showResult();
   } catch (err) {
@@ -370,12 +414,20 @@ async function runCalibration() {
 function showResult() {
   const { fit, cursor } = lastResult;
   const r = fit.report;
-  const quality = r.trackRmsPx < 40 ? 'Good' : r.trackRmsPx < 80 ? 'OK' : 'Poor (consider redoing it)';
+  const L = fit.learned;
+  const f1 = (v) => (isFinite(v) ? v.toFixed(1) : '?');
+  const f2 = (v) => (isFinite(v) ? v.toFixed(2) : '?');
   $('resultText').innerHTML =
-    `<b>${quality}.</b> Average error ${r.holdRmsPx.toFixed(0)} px on the dots and ${r.trackRmsPx.toFixed(0)} px while tracking. ` +
-    `Your head turned up to ${r.yawRangeDeg.toFixed(0)}° sideways and ${r.pitchRangeDeg.toFixed(0)}° up/down. ` +
-    `Reaction lag ${fit.lagMs} ms. Fitted distance ${r.distInScreenWidths.toFixed(2)} screen widths.<br>` +
-    `Cursor test: ${cursor.pxPerCount.toFixed(2)} px per mouse count; absolute moves ${cursor.absOk ? 'work' : 'did not work (snap-back will use screen edges only)'}.` +
+    `<b>Where you think the edges are</b> (average of your 3 rounds, head turn from the center): ` +
+    `left ${f1(L.edgesDeg.left)}°, right ${f1(L.edgesDeg.right)}°, top ${f1(L.edgesDeg.top)}°, bottom ${f1(L.edgesDeg.bottom)}°. ` +
+    `Turning your head that far puts the cursor on that edge.<br>` +
+    `<b>Holding still:</b> your head shook about ${f2(L.stillJitterDeg)}° while you held the dots. ` +
+    `Deadzone set to ${f2(L.deadzoneDeg)}° so that shake doesn't move the cursor. ` +
+    `Your head counts as moving above ${f1(L.motionDps)}°/s, and after a pause it starts again after ${f1(L.wakeDeg)}° of turn.<br>` +
+    `<b>Smooth movement:</b> while following the dot you moved at ${f1(L.speedLowDps)} to ${f1(L.speedHighDps)}°/s with about ${f2(L.moveJitterDeg)}° of shake on top. ` +
+    `Smoothing set to ${f2(L.smoothing)} (best balance for you between removing that shake and adding delay). Reaction lag ${fit.lagMs} ms.<br>` +
+    `<b>Accuracy:</b> average error ${r.holdRmsPx.toFixed(0)} px on the dots and ${r.trackRmsPx.toFixed(0)} px while following.<br>` +
+    `Cursor test: ${cursor.pxPerCount.toFixed(2)} px per mouse step; jump-back ${cursor.absOk ? 'works' : 'did not work on this computer, so it is turned off'}.` +
     (cursor.warning ? `<br><b>Note:</b> ${cursor.warning}` : '');
   drawPlot();
   $('resultCard').hidden = false;
@@ -391,7 +443,7 @@ function drawPlot() {
   ctx.clearRect(0, 0, c.width, c.height);
   ctx.strokeStyle = '#374151';
   ctx.strokeRect(cx - (W / 2) * s, cy - (H / 2) * s, W * s, H * s);
-  const m = { dist: fit.dist, gainX: fit.gainX, gainY: fit.gainY };
+  const m = fit;
   for (const p of fit.pairs) {
     if (Math.random() > 0.35) continue;  // thin out for drawing
     ctx.fillStyle = '#6b7280';
@@ -410,6 +462,13 @@ function paramsFromFit() {
   p.dist = fit.dist;
   p.gainX = fit.gainX;
   p.gainY = fit.gainY;
+  p.gainXNeg = fit.gainXNeg;
+  p.gainYNeg = fit.gainYNeg;
+  // Learned from how you hold still and how you move:
+  p.smoothing = fit.learned.smoothing;
+  p.deadzoneDeg = fit.learned.deadzoneDeg;
+  p.motionDps = fit.learned.motionDps;
+  p.wakeDeg = fit.learned.wakeDeg;
   p.screenW = screen.width;
   p.screenH = screen.height;
   p.pxPerCount = cursor.pxPerCount;
@@ -447,7 +506,7 @@ async function livePreview() {
     stage.dot(0, 0, true);
     const ring = $('preview');
     ring.style.display = 'block';
-    const m = { dist: fit.dist, gainX: fit.gainX, gainY: fit.gainY };
+    const m = fit;
     let sx = 0, sy = 0;
     streamListener = (dv) => {
       const q = [dv.getInt16(2, true), dv.getInt16(4, true), dv.getInt16(6, true), dv.getInt16(8, true)].map((v) => v / 32767);
@@ -467,6 +526,7 @@ async function livePreview() {
     log(err.message);
   } finally {
     streamListener = null;
+    await command(CMD.EXIT).catch(() => {});
     await exitFullscreen();
   }
 }
@@ -495,6 +555,46 @@ async function saveCalibration() {
   }
 }
 
+// ---------------------------------------------------------------- sensor check
+let checking = false;
+async function toggleCheck() {
+  if (checking) {
+    checking = false;
+    streamListener = null;
+    $('checkBtn').textContent = 'Start sensor check';
+    $('checkOut').textContent = 'Not running.';
+    await command(CMD.EXIT).catch(() => {});
+    return;
+  }
+  await readParams();
+  const p = dev.p;
+  const cal = !!(p.flags & FLAG.CALIBRATED);
+  let ref = null;
+  checking = true;
+  $('checkBtn').textContent = 'Stop sensor check';
+  await command(CMD.ENTER);
+  let last = 0;
+  streamListener = (dv) => {
+    const q = [dv.getInt16(2, true), dv.getInt16(4, true), dv.getInt16(6, true), dv.getInt16(8, true)].map((v) => v / 32767);
+    const g = dv.byteLength >= 16 ? [dv.getInt16(10, true), dv.getInt16(12, true), dv.getInt16(14, true)].map((v) => v / 10) : null;
+    const now = performance.now();
+    if (now - last < 100) return;
+    last = now;
+    let text = g
+      ? `Gyro (degrees/second):  X ${g[0].toFixed(1).padStart(7)}   Y ${g[1].toFixed(1).padStart(7)}   Z ${g[2].toFixed(1).padStart(7)}\n`
+      : 'Gyro numbers need the new firmware.\n';
+    if (cal) {
+      const a = headAngles(q, p.fwd);
+      if (!ref) ref = a;
+      const yaw = wrapPi(a.heading - ref.heading) / DEG, pitch = (a.elevation - ref.elevation) / DEG;
+      text += `Head turned sideways: ${yaw.toFixed(1).padStart(6)}°    up/down: ${pitch.toFixed(1).padStart(6)}°   (0 = where it was when you clicked Start)`;
+    } else {
+      text += 'Calibrate first to see head angles. Until then, check that a gyro number changes when you turn your head.';
+    }
+    $('checkOut').textContent = text;
+  };
+}
+
 // ---------------------------------------------------------------- wire up
 if (!navigator.bluetooth) {
   $('unsupported').hidden = false;
@@ -507,6 +607,24 @@ $('redoBtn').onclick = runCalibration;
 $('tryBtn').onclick = livePreview;
 $('saveCalBtn').onclick = saveCalibration;
 $('applyBtn').onclick = applySettings;
+$('checkBtn').onclick = toggleCheck;
+$('pinBtn').onclick = async () => {
+  const pin = $('pinInput').value.trim();
+  if (!/^[0-9]{6}$/.test(pin)) { log('The PIN must be exactly 6 digits.'); return; }
+  if (!confirm(`Set the pairing PIN to ${pin}? Write it down. The glasses restart.`)) return;
+  await command(CMD.SET_PIN, ...[...pin].map((c) => c.charCodeAt(0)));
+  log(`PIN set to ${pin}. The glasses are restarting; click Connect again in a few seconds.`);
+};
+$('forgetBtn').onclick = async () => {
+  if (!confirm('Forget every paired computer? You will have to remove HeadMouse from your Bluetooth settings and pair again with the PIN.')) return;
+  await command(CMD.FORGET);
+  log('Pairings cleared. Remove HeadMouse from your Bluetooth settings, then pair again with the PIN.');
+};
+$('dfuBtn').onclick = async () => {
+  if (!confirm('Restart the glasses with Bluetooth update mode on (for one start)?')) return;
+  await command(CMD.DFU_ONCE);
+  log('Restarting in update mode. Now send the update from the nRF Connect app (see the README).');
+};
 $('recenterBtn').onclick = async () => { await command(CMD.RECENTER); log('Recentered. Click "Save settings" to keep the new up/down center after a restart.'); };
 $('resetBtn').onclick = async () => {
   if (!confirm('Reset all settings, including the calibration, to defaults?')) return;

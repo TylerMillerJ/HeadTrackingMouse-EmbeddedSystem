@@ -6,13 +6,18 @@
 // What it does:
 //   - Tracks the absolute orientation of the head (gyro + accelerometer, Mahony filter).
 //   - Turns that orientation into a screen point with a 3D ray model:
-//       x = dist * tan(gainX * yaw)
-//       y = dist * tan(gainY * pitch) / cos(gainX * yaw)
+//       x = dist * tan(gx * yaw)
+//       y = dist * tan(gy * pitch) / cos(gx * yaw)
+//     where gx and gy are set separately for left/right and up/down from where YOU think the
+//     screen edges are (measured during calibration)
 //     so one degree of head turn moves the cursor further near the screen edges than near the
 //     center, the same way a laser pointer fixed to the head would.
+//   - Does not touch the cursor until the web page has calibrated it (FLAG_CALIBRATED).
 //   - Sends that point to the computer as a normal Bluetooth mouse (no driver). It moves the cursor
 //     with RELATIVE reports, so a physical mouse can still move the cursor too. See
 //     "Sharing the cursor with a physical mouse" below.
+//   - Pairing needs a 6-digit PIN (default 123456, change it on the web page). The settings service
+//     only works over a paired, encrypted link.
 //   - A BLE settings service lets the web calibration page stream orientation, run tests, and write
 //     settings. Settings are saved to internal flash with a CRC and used on every start.
 //   - No button. Power comes from USB or from the battery through an on/off switch.
@@ -45,6 +50,11 @@ using namespace Adafruit_LittleFS_Namespace;
 // The name shown in Bluetooth settings and in the web page's device picker. Keep it under 20 characters.
 static const char* DEVICE_NAME = "HeadMouse";
 
+// Firmware version. The web page compares this with the newest version it knows about.
+// Bump it (and LATEST_FIRMWARE in web/app.js) with every firmware change.
+static const uint8_t FW_MAJOR = 2;
+static const uint8_t FW_MINOR = 2;
+
 // ---------------------------------------------------------------- timing
 static const uint32_t ACTIVE_PERIOD_MS  = 10;    // 100 Hz while moving
 static const uint32_t IDLE_PERIOD_MS    = 40;    // 25 Hz after being still
@@ -65,7 +75,7 @@ struct __attribute__((packed)) Params {
   float   fwd[3];        // head "forward" direction in sensor axes (unit vector), from calibration
   float   pitch0;        // rad, head elevation when looking at the screen center
   float   dist;          // screen distance in screen pixels (fitted, not measured)
-  float   gainX, gainY;  // head angle -> pointer angle multipliers (signed; the sign sets direction)
+  float   gainX, gainY;  // head angle -> pointer angle multipliers for yaw >= 0 / pitch >= 0 (signed)
   float   screenW;       // screen size in CSS pixels (what the browser calls screen.width)
   float   screenH;
   float   pxPerCount;    // screen pixels the cursor moves per HID count (measured by the page)
@@ -75,14 +85,17 @@ struct __attribute__((packed)) Params {
   float   wakeDeg;       // after resting, head must turn this far before the cursor moves
   float   restAfterS;    // head still this long -> rest
   float   resyncAfterS;  // rested this long -> next wake re-syncs with an absolute report
-  float   sens[4];       // reserved for sensitivity rules (see shapeAngles)
+  float   gainXNeg;      // same for yaw < 0 (each side has its own gain, from that side's edge)
+  float   gainYNeg;      // same for pitch < 0
+  float   motionDps;     // head speed (deg/s) that counts as moving; learned from your "still" holds
+  float   spare;         // reserved for sensitivity rules (see shapeAngles)
   uint8_t flags;         // ParamFlags
   uint8_t version;       // PARAMS_VERSION
   uint8_t reserved[2];
 };
 static_assert(sizeof(Params) == 92, "Params must be 92 bytes");
 
-static const uint8_t PARAMS_VERSION = 2;
+static const uint8_t PARAMS_VERSION = 3;
 
 struct __attribute__((packed)) StoredSettings {
   uint32_t magic;    // 'HMS2'
@@ -92,8 +105,8 @@ struct __attribute__((packed)) StoredSettings {
   uint32_t crc;      // CRC32 over everything above
 };
 
-static const uint32_t SETTINGS_MAGIC = 0x32534D48; // "HMS2"
-static const char*    SETTINGS_PATH  = "/settings2.bin";
+static const uint32_t SETTINGS_MAGIC = 0x33534D48; // "HMS3"
+static const char*    SETTINGS_PATH  = "/settings3.bin";
 
 static Params defaultParams() {
   Params p;
@@ -104,14 +117,17 @@ static Params defaultParams() {
   p.dist = 1500;
   p.gainX = 1.5f;
   p.gainY = -1.5f;
+  p.gainXNeg = 1.5f;
+  p.gainYNeg = -1.5f;
+  p.motionDps = 6.0f;
   p.screenW = 1920;
   p.screenH = 1080;
   p.pxPerCount = 1;
-  p.smoothing = 0.5f;
-  p.deadzoneDeg = 0.15f;
-  p.wakeDeg = 3.0f;
-  p.restAfterS = 0.6f;
-  p.resyncAfterS = 4.0f;
+  p.smoothing = 0.75f;
+  p.deadzoneDeg = 0.25f;
+  p.wakeDeg = 2.0f;
+  p.restAfterS = 1.0f;
+  p.resyncAfterS = 5.0f;
   p.flags = FLAG_ABS_SYNC | FLAG_EDGE_SYNC | FLAG_AUTO_BIAS;
   p.version = PARAMS_VERSION;
   return p;
@@ -137,6 +153,9 @@ static bool paramsValid(const Params& p) {
          p.dist > 50 && p.dist < 50000 &&
          fabsf(p.gainX) > 0.05f && fabsf(p.gainX) < 20 &&
          fabsf(p.gainY) > 0.05f && fabsf(p.gainY) < 20 &&
+         fabsf(p.gainXNeg) > 0.05f && fabsf(p.gainXNeg) < 20 &&
+         fabsf(p.gainYNeg) > 0.05f && fabsf(p.gainYNeg) < 20 &&
+         p.motionDps >= 1 && p.motionDps <= 60 &&
          p.screenW >= 100 && p.screenW < 20000 && p.screenH >= 100 && p.screenH < 20000 &&
          p.pxPerCount > 0.05f && p.pxPerCount < 20 &&
          finite3(p.gyroBias[0], p.gyroBias[1], p.gyroBias[2]) && fabsf(p.gyroBias[0]) < 30 && fabsf(p.gyroBias[1]) < 30 && fabsf(p.gyroBias[2]) < 30 &&
@@ -174,6 +193,41 @@ static bool saveSettings() {
   size_t n = f.write((const uint8_t*)&s, sizeof(s));
   f.close();
   return n == sizeof(s);
+}
+
+// ---------------------------------------------------------------- pairing PIN and update mode
+// Pairing PIN: a computer has to type it once when it pairs. Without pairing nobody can read or
+// change the settings. Change it from the web page. Forgot it? See "resetpin" in loop().
+static const char* DEFAULT_PIN = "123456";
+static const char* PIN_PATH = "/pin.txt";
+static const char* DFU_ONCE_PATH = "/dfu_once";
+static char devicePin[7] = "123456";
+static bool dfuThisStart = false;
+
+static void loadPin() {
+  strcpy(devicePin, DEFAULT_PIN);
+  File f(InternalFS);
+  if (!f.open(PIN_PATH, FILE_O_READ)) return;
+  char buf[7] = {0};
+  int n = f.read(buf, 6);
+  f.close();
+  if (n != 6) return;
+  for (int i = 0; i < 6; i++) if (buf[i] < '0' || buf[i] > '9') return;
+  memcpy(devicePin, buf, 7);
+}
+
+static bool savePin(const char* pin) {
+  InternalFS.remove(PIN_PATH);
+  File f(InternalFS);
+  if (!f.open(PIN_PATH, FILE_O_WRITE)) return false;
+  size_t n = f.write((const uint8_t*)pin, 6);
+  f.close();
+  return n == 6;
+}
+
+static void restartDevice() {
+  delay(300);  // let the last Bluetooth reply go out
+  NVIC_SystemReset();
 }
 
 // ---------------------------------------------------------------- HID report map
@@ -227,11 +281,13 @@ static void sendAbs(float xPx, float yPx) {
 // ---------------------------------------------------------------- settings service (BLE GATT)
 // Service : 6e400200-8a3c-4f2b-9d4e-48b1c0a1f001
 // Control : 6e400201-...  write, 1-8 bytes: command byte + arguments (see Command)
-// Stream  : 6e400202-...  notify, 12 bytes, only while calibrating, 100 Hz:
-//                         uint16 time ms, int16 qw,qx,qy,qz (x32767), int16 gyro speed (0.1 deg/s)
+// Stream  : 6e400202-...  notify, 16 bytes, only while calibrating, 100 Hz:
+//                         uint16 time ms, int16 qw,qx,qy,qz (x32767),
+//                         int16 gyro x,y,z after bias (0.1 deg/s) for the page's sensor check
 // Params  : 6e400203-...  read/write, 92 bytes (struct Params)
-// Status  : 6e400204-...  read/notify, 4 bytes: mode (0 normal, 1 calibrating), params.flags,
-//                         last save result (0 none, 1 ok, 2 failed), bias capture counter
+// Status  : 6e400204-...  read/notify, 6 bytes: mode (0 normal, 1 calibrating), params.flags,
+//                         last save result (0 none, 1 ok, 2 failed), bias capture counter,
+//                         firmware version major, minor
 #define HM_UUID(b) { 0x01, 0xf0, 0xa1, 0xc0, 0xb1, 0x48, 0x4e, 0x9d, 0x2b, 0x4f, 0x3c, 0x8a, b, 0x02, 0x40, 0x6e }
 static const uint8_t UUID_SVC[16]    = HM_UUID(0x00);
 static const uint8_t UUID_CTRL[16]   = HM_UUID(0x01);
@@ -248,8 +304,12 @@ enum Command : uint8_t {
   CMD_RECENTER        = 0x06,  // the current head direction becomes the screen center
   CMD_TEST_REL        = 0x07,  // args: int8 dx, int8 dy, uint8 count. Sends count relative reports
   CMD_TEST_ABS        = 0x08,  // args: uint16 x, uint16 y (0..32767). Sends one absolute report
+  CMD_DFU_ONCE        = 0x09,  // restart with the Bluetooth update service turned on, for one start only
+  CMD_SET_PIN         = 0x0A,  // args: 6 ASCII digits. New pairing PIN; the device restarts
+  CMD_FORGET_PAIRINGS = 0x0B,  // forget every paired computer; the device restarts
 };
 
+BLEDfu            bledfu;   // firmware updates over Bluetooth; only turned on for one start after CMD_DFU_ONCE
 BLEDis            bledis;
 BLEBas            blebas;
 BLEService        setSvc(UUID_SVC);
@@ -263,6 +323,10 @@ static volatile bool saveRequested = false;      // flash writes happen in loop(
 static volatile bool recenterRequested = false;
 static volatile bool biasRequested = false;
 static volatile bool resetPointerRequested = false;
+static volatile bool dfuOnceRequested = false;
+static volatile bool forgetRequested = false;
+static volatile bool pinPending = false;
+static char pendingPin[7] = {0};
 static uint8_t  saveResult = 0;
 static uint8_t  biasCounter = 0;
 
@@ -274,7 +338,7 @@ static volatile bool     testAbsPending = false;
 static volatile uint16_t testAbsX = 0, testAbsY = 0;
 
 static void publishStatus() {
-  uint8_t s[4] = { (uint8_t)(calibrating ? 1 : 0), params.flags, saveResult, biasCounter };
+  uint8_t s[6] = { (uint8_t)(calibrating ? 1 : 0), params.flags, saveResult, biasCounter, FW_MAJOR, FW_MINOR };
   statusChr.write(s, sizeof(s));
   statusChr.notify(s, sizeof(s));
 }
@@ -294,6 +358,15 @@ static void onCtrlWrite(uint16_t, BLECharacteristic*, uint8_t* d, uint16_t len) 
     case CMD_RECENTER:        recenterRequested = true; break;
     case CMD_TEST_REL:
       if (len >= 4) { testRelDx = (int8_t)d[1]; testRelDy = (int8_t)d[2]; testRelCount = d[3]; testRelPending = true; }
+      break;
+    case CMD_DFU_ONCE:        dfuOnceRequested = true; break;
+    case CMD_FORGET_PAIRINGS: forgetRequested = true; break;
+    case CMD_SET_PIN:
+      if (len >= 7) {
+        bool ok = true;
+        for (int i = 0; i < 6; i++) ok = ok && d[1 + i] >= '0' && d[1 + i] <= '9';
+        if (ok) { memcpy(pendingPin, d + 1, 6); pendingPin[6] = 0; pinPending = true; }
+      }
       break;
     case CMD_TEST_ABS:
       if (len >= 5) { testAbsX = d[1] | (d[2] << 8); testAbsY = d[3] | (d[4] << 8); testAbsPending = true; }
@@ -318,26 +391,26 @@ static void setupSettingsService() {
   setSvc.begin();
 
   ctrlChr.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP);
-  ctrlChr.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
+  ctrlChr.setPermission(SECMODE_NO_ACCESS, SECMODE_ENC_WITH_MITM);
   ctrlChr.setMaxLen(8);
   ctrlChr.setWriteCallback(onCtrlWrite);
   ctrlChr.begin();
 
   streamChr.setProperties(CHR_PROPS_NOTIFY);
-  streamChr.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
-  streamChr.setFixedLen(12);
+  streamChr.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
+  streamChr.setFixedLen(16);
   streamChr.begin();
 
   paramsChr.setProperties(CHR_PROPS_READ | CHR_PROPS_WRITE);
-  paramsChr.setPermission(SECMODE_OPEN, SECMODE_OPEN);
+  paramsChr.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM);
   paramsChr.setFixedLen(sizeof(Params));
   paramsChr.setWriteCallback(onParamsWrite);
   paramsChr.begin();
   paramsChr.write(&params, sizeof(params));
 
   statusChr.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
-  statusChr.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
-  statusChr.setFixedLen(4);
+  statusChr.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
+  statusChr.setFixedLen(6);
   statusChr.begin();
   publishStatus();
 }
@@ -470,8 +543,8 @@ static void blink(uint8_t led, uint32_t ms) {
 
 // ---------------------------------------------------------------- pointer
 // Sensitivity hook. Tyler's sensitivity rules go here. Input and output are head angles in
-// radians, measured from the screen center. params.sens[0..3] are free for these rules and are
-// written by the page and saved to flash with everything else. Default: no change.
+// radians, measured from the screen center. params.spare is free for these rules and is saved to
+// flash with everything else. Default: no change.
 static void shapeAngles(float& yaw, float& pitch) {
   (void)yaw; (void)pitch;
 }
@@ -479,8 +552,10 @@ static void shapeAngles(float& yaw, float& pitch) {
 // Screen point (pixels from the top-left corner) where the head points, from the 3D ray model.
 static void pointFromAngles(float yaw, float pitch, float& x, float& y) {
   const float LIM = 1.4f;  // rad, keeps tan() finite when looking far away from the screen
-  float ax = constrain(params.gainX * yaw, -LIM, LIM);
-  float ay = constrain(params.gainY * pitch, -LIM, LIM);
+  float gx = yaw >= 0 ? params.gainX : params.gainXNeg;
+  float gy = pitch >= 0 ? params.gainY : params.gainYNeg;
+  float ax = constrain(gx * yaw, -LIM, LIM);
+  float ay = constrain(gy * pitch, -LIM, LIM);
   x = params.screenW * 0.5f + params.dist * tanf(ax);
   y = params.screenH * 0.5f + params.dist * tanf(ay) / cosf(ax);
 }
@@ -493,14 +568,14 @@ static float smYaw = 0, smPitch = 0;        // smoothed angles
 static float outYaw = 0, outPitch = 0;      // after deadzone
 static float restYaw = 0, restPitch = 0;
 static PointerState pstate = PS_RESTING;
-static uint32_t lastMotionAt = 0;           // last time the head turned faster than MOTION_DPS
+static uint32_t lastMotionAt = 0;           // last time the head turned faster than params.motionDps
 static uint32_t restSince = 0;
 static bool  synced = false;                // false until the first absolute sync after connecting
 static float beliefX = 0, beliefY = 0;      // where the device believes the cursor is (pixels)
 static float pendX = 0, pendY = 0;          // HID counts still to send
 static int8_t edgeX = 0, edgeY = 0;         // which edge was last pushed (-1, 0, 1)
 
-static const float MOTION_DPS = 6.0f;
+static const float MOTION_DPS = 6.0f;  // only for switching to the slower idle sample rate
 static const int   MAX_REPORTS_PER_TICK = 6;
 
 static void resetPointer() {
@@ -581,7 +656,7 @@ static void updatePointer(uint32_t now, float headSpeedDps) {
   float tx, ty;
   pointFromAngles(sy, sp, tx, ty);
 
-  if (headSpeedDps > MOTION_DPS) lastMotionAt = now;
+  if (headSpeedDps > params.motionDps) lastMotionAt = now;
 
   if (pstate == PS_ENGAGED) {
     if (now - lastMotionAt > (uint32_t)(params.restAfterS * 1000)) {
@@ -601,8 +676,12 @@ static void updatePointer(uint32_t now, float headSpeedDps) {
       syncAbsolute(tx, ty);
       return;
     }
-    if (!synced) { beliefX = constrain(tx, 0.0f, params.screenW - 1); beliefY = constrain(ty, 0.0f, params.screenH - 1); synced = true; }
-    // Otherwise the catch-up movement is sent below, relative to wherever the cursor is now.
+    // Short rest: continue from where the cursor is now, without a catch-up jump. The head movement
+    // that woke the pointer is not replayed; edge sync or the next long rest puts it back in line.
+    beliefX = constrain(tx, 0.0f, params.screenW - 1);
+    beliefY = constrain(ty, 0.0f, params.screenH - 1);
+    synced = true;
+    return;
   }
 
   float dx = constrain(tx, 0.0f, params.screenW - 1) - beliefX;
@@ -677,20 +756,26 @@ static void sampleStep(uint32_t now) {
   if (!Bluefruit.connected()) return;
 
   if (calibrating) {
-    int16_t pkt[6];
+    int16_t pkt[8];
     uint16_t t = (uint16_t)now;
     memcpy(&pkt[0], &t, 2);
     pkt[1] = (int16_t)(q0 * 32767); pkt[2] = (int16_t)(q1 * 32767);
     pkt[3] = (int16_t)(q2 * 32767); pkt[4] = (int16_t)(q3 * 32767);
-    pkt[5] = (int16_t)constrain(speed * 10, 0.0f, 32767.0f);
+    for (int i = 0; i < 3; i++) pkt[5 + i] = (int16_t)constrain(g[i] * 10, -32767.0f, 32767.0f);
     streamChr.notify(pkt, sizeof(pkt));
     lastMoveAt = now;  // stay at full rate while calibrating
     return;
   }
 
   if (resetPointerRequested) { resetPointerRequested = false; resetPointer(); }
-  if (recenterRequested) { recenterRequested = false; recenter(); return; }
+  if (recenterRequested) {
+    recenterRequested = false;
+    if (params.flags & FLAG_CALIBRATED) recenter();
+    return;
+  }
 
+  // No cursor control until the web page has calibrated the device.
+  if (!(params.flags & FLAG_CALIBRATED)) return;
   updatePointer(now, speed);
 }
 
@@ -715,8 +800,18 @@ void setup() {
   digitalWrite(LED_GREEN, HIGH);
   digitalWrite(LED_BLUE, LOW);   // blue on during boot
 
+  Serial.begin(115200);
   InternalFS.begin();
   if (!loadSettings()) params = defaultParams();
+  loadPin();
+  {
+    File f(InternalFS);
+    if (f.open(DFU_ONCE_PATH, FILE_O_READ)) {  // update mode was requested: on for this start only
+      f.close();
+      InternalFS.remove(DFU_ONCE_PATH);
+      dfuThisStart = true;
+    }
+  }
 
   imuPower(true);
   imu.settings.gyroRange = 500;   // deg/s; finer steps than the 2000 default, still enough for head turns
@@ -726,13 +821,18 @@ void setup() {
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);  // larger MTU so the 92-byte params fit in one write
   Bluefruit.begin(2, 0);                         // 2 links so advertising can continue while connected
   Bluefruit.setTxPower(0);
+  Bluefruit.Security.setPIN(devicePin);  // computers must enter this PIN to pair
   Bluefruit.setName(DEVICE_NAME);
   Bluefruit.Periph.setConnInterval(6, 12);       // 7.5-15 ms
   Bluefruit.Periph.setConnectCallback(onConnect);
   Bluefruit.Periph.setDisconnectCallback(onDisconnect);
 
+  if (dfuThisStart) bledfu.begin();  // must be the first service
   bledis.setManufacturer("DIY");
   bledis.setModel("HeadMouse v2");
+  static char fwRev[8];
+  snprintf(fwRev, sizeof(fwRev), "%u.%u", FW_MAJOR, FW_MINOR);
+  bledis.setFirmwareRev(fwRev);
   bledis.begin();
   blebas.begin();
   blebas.write(readBatteryPercent());
@@ -749,6 +849,44 @@ void setup() {
 void loop() {
   static uint32_t lastBattery = 0;
   uint32_t now = millis();
+
+  if (pinPending) {
+    pinPending = false;
+    bool ok = savePin(pendingPin);
+    blink(ok ? LED_GREEN : LED_RED, 300);
+    if (ok) restartDevice();
+  }
+  if (forgetRequested) {
+    forgetRequested = false;
+    Bluefruit.Periph.clearBonds();
+    restartDevice();
+  }
+  if (dfuOnceRequested) {
+    dfuOnceRequested = false;
+    File f(InternalFS);
+    if (f.open(DFU_ONCE_PATH, FILE_O_WRITE)) { f.write((const uint8_t*)"1", 1); f.close(); }
+    restartDevice();
+  }
+
+  // Recovery over USB (needs the cable, so it is safe): open a serial monitor at 115200 and type
+  // resetpin  -> PIN back to 123456 and all pairings forgotten.
+  static char line[16];
+  static uint8_t lineLen = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      line[lineLen] = 0;
+      if (strcmp(line, "resetpin") == 0) {
+        InternalFS.remove(PIN_PATH);
+        Bluefruit.Periph.clearBonds();
+        Serial.println("PIN reset to 123456 and pairings cleared. Restarting.");
+        restartDevice();
+      }
+      lineLen = 0;
+    } else if (lineLen < sizeof(line) - 1) {
+      line[lineLen++] = c;
+    }
+  }
 
   if (saveRequested) {
     saveRequested = false;

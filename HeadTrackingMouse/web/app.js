@@ -67,6 +67,18 @@ function showConnected(on) {
   if (!on) $('resultCard').hidden = true;
 }
 
+// Runs one connection step with a time limit, so a stuck step says which one it was.
+async function step(label, promise, ms = 12000) {
+  setStatus('busy', `${label}...`);
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`"${label}" took longer than ${ms / 1000} s`)), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 async function connect() {
   try {
     setStatus('busy', 'Pick HeadMouse in the list that opens...');
@@ -76,23 +88,30 @@ async function connect() {
     });
     dev.device = device;
     device.addEventListener('gattserverdisconnected', onDisconnected);
-    setStatus('busy', `Connecting to ${device.name || 'HeadMouse'}...`);
-    const server = await device.gatt.connect();
-    const svc = await server.getPrimaryService(SVC);
-    dev.ctrl = await svc.getCharacteristic(CTRL);
+    let server;
+    try {
+      server = await step('1/5 Opening the Bluetooth link', device.gatt.connect());
+    } catch {
+      // Linux sometimes needs a second try when the computer already has the device connected.
+      try { device.gatt.disconnect(); } catch { /* ignore */ }
+      await sleep(1000);
+      server = await step('1/5 Opening the Bluetooth link (2nd try)', device.gatt.connect());
+    }
+    const svc = await step('2/5 Finding the HeadMouse settings service', server.getPrimaryService(SVC));
+    dev.ctrl = await step('3/5 Reading the settings layout', svc.getCharacteristic(CTRL));
     dev.stream = await svc.getCharacteristic(STREAM);
     dev.params = await svc.getCharacteristic(PARAMS);
     dev.status = await svc.getCharacteristic(STATUS);
     dev.status.addEventListener('characteristicvaluechanged', (e) => { dev.st = parseStatus(e.target.value); });
-    await dev.status.startNotifications();
-    dev.st = parseStatus(await dev.status.readValue());
+    await step('4/5 Turning on status updates', dev.status.startNotifications());
+    dev.st = parseStatus(await step('4/5 Reading status', dev.status.readValue()));
     dev.stream.addEventListener('characteristicvaluechanged', (e) => streamListener && streamListener(e.target.value));
-    await readParams();
+    await step('5/5 Reading the settings', readParams());
     let battery = '';
     try {
-      const b = await (await server.getPrimaryService('battery_service')).getCharacteristic('battery_level');
+      const b = await step('Reading battery', server.getPrimaryService('battery_service').then((s) => s.getCharacteristic('battery_level')), 3000);
       battery = ` Battery ${(await b.readValue()).getUint8(0)}%.`;
-    } catch { /* battery service is optional */ }
+    } catch { /* battery service is optional; Linux hides it from browsers */ }
     const fw = dev.st.fw;
     const old = fw[0] < LATEST_FIRMWARE[0] || (fw[0] === LATEST_FIRMWARE[0] && fw[1] < LATEST_FIRMWARE[1]);
     setStatus('on', `Connected to ${device.name || 'HeadMouse'}. Firmware ${fw.join('.')}.${battery}` +
@@ -105,7 +124,12 @@ async function connect() {
     }
   } catch (err) {
     setStatus('off', 'Not connected. Click Connect and pick HeadMouse.');
-    if (err.name !== 'NotFoundError') log(`Connect failed: ${err.message}`);
+    if (err.name !== 'NotFoundError') {
+      log(`Connect failed: ${err.message}\n` +
+        'On Linux, try: run "bluetoothctl disconnect" followed by the HeadMouse address, then click Connect again. ' +
+        'Also check chrome://flags/#enable-experimental-web-platform-features is Enabled. Send this message to Claude if it still fails.');
+      try { dev.device && dev.device.gatt.disconnect(); } catch { /* ignore */ }
+    }
   }
 }
 

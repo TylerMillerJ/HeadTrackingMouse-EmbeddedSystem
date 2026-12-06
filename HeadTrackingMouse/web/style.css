@@ -55,3 +55,18 @@ button.big { font-size: 22px; padding: 16px 48px; border-radius: 12px; margin: 1
 button.big:hover { background: #1d4ed8; }
 .demo canvas { background: #0f172a; }
 @media (max-width: 720px) { .hero { grid-template-columns: 1fr; } .hero-art { max-width: 260px; margin: 0 auto; } }
+
+.sens { background: #f4f7fd; border: 1px solid #dbe4f5; border-radius: 10px; padding: 12px 14px; }
+.sens-row { display: grid; grid-template-columns: 190px 1fr 52px; align-items: center; gap: 12px; margin: 6px 0; }
+.sens-row .name { font-weight: 600; }
+.sens-row input[type=range] { width: 100%; }
+.sens-row output { font: 600 15px ui-monospace, monospace; text-align: right; }
+.sens .desc { color: #5b6475; font-size: 13.5px; margin: 6px 0 0; }
+
+button.ok { background: #16a34a !important; border-color: #16a34a !important; color: #fff !important; opacity: 1 !important; }
+button.err { background: #dc2626 !important; border-color: #dc2626 !important; color: #fff !important; opacity: 1 !important; }
+#toast { position: fixed; top: 64px; left: 50%; transform: translate(-50%, -20px); z-index: 20; padding: 12px 22px; border-radius: 10px;
+         font-weight: 600; color: #fff; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: 80%; }
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+#toast.ok { background: #16a34a; }
+#toast.err { background: #dc2626; }

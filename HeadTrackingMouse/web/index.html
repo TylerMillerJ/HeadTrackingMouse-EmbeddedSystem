@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
 </head>
 <body>
+  <div id="toast"></div>
   <header class="topbar">
     <div class="brand">HeadMouse</div>
     <div class="status-row">
@@ -123,6 +124,16 @@
       <p class="hint">Each setting says what higher and lower do, the allowed range, and the default.
          Click <b>Save settings</b> to send them to the glasses and keep them after power-off.</p>
       <div class="settings">
+        <div class="sens">
+          <div class="sens-row"><span class="name">Horizontal sensitivity</span>
+            <input id="sensX" type="range" min="0.1" max="1.5" step="0.05"><output id="sensXOut"></output></div>
+          <div class="sens-row"><span class="name">Vertical sensitivity</span>
+            <input id="sensY" type="range" min="0.1" max="1.5" step="0.05"><output id="sensYOut"></output></div>
+          <p class="desc">How fast the cursor moves left/right and up/down for the same head turn. Lower = slower: you turn your head
+            further to cross the screen. Higher = faster. 1.00 = exactly your calibration. Range 0.10 to 1.50.
+            After calibration both start at 0.60. Changes apply right away while connected; click <b>Save settings</b> to keep them.</p>
+        </div>
+        <p class="hint">The four edge values below already include the sensitivity above.</p>
         <label><span class="name">Head turn to reach the left edge (degrees)</span>
           <input id="e_left" type="number" step="0.5" min="2" max="60">
           <span class="desc">How far you turn your head from the screen center to put the cursor on the left edge.

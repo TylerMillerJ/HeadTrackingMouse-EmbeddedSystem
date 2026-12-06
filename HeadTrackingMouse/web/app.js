@@ -9,7 +9,7 @@ const FLAG = { CALIBRATED: 1, ABS: 2, EDGE: 4, BIAS: 8, PIN: 16 };
 const PARAMS_VERSION = 3;
 const PARAMS_SIZE = 92;
 // Newest firmware version. Keep equal to FW_MAJOR/FW_MINOR in HeadMouse.ino.
-const LATEST_FIRMWARE = [2, 4];
+const LATEST_FIRMWARE = [2, 5];
 // Oldest firmware with the settings layout this page uses.
 const MIN_FIRMWARE = [2, 2];
 
@@ -49,6 +49,14 @@ function packParams(p) {
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function log(msg) { $('log').textContent = msg; console.log(msg); }
+// Big message at the top of the screen for a few seconds (green = worked, red = failed).
+function toast(msg, ok = true) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = ok ? 'show ok' : 'show err';
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.className = ''; }, 4000);
+}
 
 // ---------------------------------------------------------------- connection
 const dev = { device: null, ctrl: null, stream: null, params: null, status: null, p: null, st: null };
@@ -170,7 +178,9 @@ function onDisconnected() {
 function parseStatus(dv) {
   // Firmware 2.0 sent 4 bytes (no version); 2.1 and later send the version in bytes 4-5.
   const fw = dv.byteLength >= 6 ? [dv.getUint8(4), dv.getUint8(5)] : [2, 0];
-  return { mode: dv.getUint8(0), flags: dv.getUint8(1), saveResult: dv.getUint8(2), biasCount: dv.getUint8(3), fw };
+  // Firmware 2.5+ adds a recenter counter in byte 6 so the page can confirm a recenter.
+  const recenters = dv.byteLength >= 7 ? dv.getUint8(6) : null;
+  return { mode: dv.getUint8(0), flags: dv.getUint8(1), saveResult: dv.getUint8(2), biasCount: dv.getUint8(3), fw, recenters };
 }
 
 async function command(...bytes) {
@@ -206,16 +216,54 @@ async function writeParams(p) {
   }
 }
 
+async function readStatus() {
+  dev.st = parseStatus(await dev.status.readValue());
+  return dev.st;
+}
+
+// Saves to flash and waits for the device's answer. Returns true (saved), false (device says it
+// failed). Firmware 2.5+ sets the result to 0 when a save starts, so an old result can't be mistaken
+// for this one. Older firmware: the answer can't be told apart, so it reports what it reads.
 async function saveToFlash() {
-  const before = dev.st ? dev.st.saveResult : 0;
-  dev.st && (dev.st.saveResult = 0);
   await command(CMD.SAVE);
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 40; i++) {
     await sleep(100);
-    if (!dev.statusNotify) { try { dev.st = parseStatus(await dev.status.readValue()); } catch { /* try again */ } }
-    if (dev.st && dev.st.saveResult) return dev.st.saveResult === 1;
+    try { await readStatus(); } catch { continue; }
+    if (dev.st.saveResult === 1) return true;
+    if (dev.st.saveResult === 2) return false;
   }
-  return before === 1;
+  throw new Error('The device did not answer the save within 4 seconds.');
+}
+
+// Shows the state of an action on the button itself: busy text, then a green check or a red cross.
+async function withFeedback(btn, busyText, fn) {
+  const label = btn.dataset.label || (btn.dataset.label = btn.textContent);
+  btn.disabled = true;
+  btn.classList.remove('ok', 'err');
+  btn.textContent = busyText;
+  try {
+    btn.textContent = await fn();
+    btn.classList.add('ok');
+    toast(btn.textContent, true);
+  } catch (err) {
+    btn.textContent = 'Failed ✗';
+    btn.classList.add('err');
+    toast(err.message, false);
+    log(err.message);
+  }
+  setTimeout(() => { btn.textContent = label; btn.disabled = false; btn.classList.remove('ok', 'err'); }, 3000);
+}
+
+async function recenterNow() {
+  if (!(dev.p.flags & FLAG.CALIBRATED)) throw new Error('Calibrate first; recentering needs a calibration.');
+  const before = (await readStatus()).recenters;
+  await command(CMD.RECENTER);
+  if (before === null) return 'Sent ✓';  // firmware before 2.5 can't confirm
+  for (let i = 0; i < 20; i++) {
+    await sleep(100);
+    if ((await readStatus()).recenters !== before) return 'Centered ✓';
+  }
+  throw new Error('The device did not confirm the recenter.');
 }
 
 function updateCalState() {
@@ -234,10 +282,46 @@ function updateCalState() {
 const NUM_FIELDS = ['smoothing', 'deadzoneDeg', 'motionDps', 'wakeDeg', 'restAfterS', 'resyncAfterS'];
 const EDGE_FIELDS = ['left', 'right', 'up', 'down'];
 
+// ---------------------------------------------------------------- sensitivity
+// Horizontal and vertical sensitivity scale the calibrated gains. Both are kept on the device in
+// the "spare" number as (x * 100) * 1000 + (y * 100), so firmware 2.2+ needs no change.
+// 0 (never set) means 1.00 / 1.00.
+const DEFAULT_SENS = 0.5;
+function getSens(p) {
+  const v = Math.round(p.spare || 0);
+  if (v <= 0) return { x: 1, y: 1 };
+  return { x: Math.floor(v / 1000) / 100 || 1, y: (v % 1000) / 100 || 1 };
+}
+function withSens(p, x, y) {
+  const q = structuredClone(p);
+  const old = getSens(p);
+  q.gainX = p.gainX / old.x * x; q.gainXNeg = p.gainXNeg / old.x * x;
+  q.gainY = p.gainY / old.y * y; q.gainYNeg = p.gainYNeg / old.y * y;
+  q.spare = Math.round(x * 100) * 1000 + Math.round(y * 100);
+  return q;
+}
+let sensTimer = null;
+function onSensInput() {
+  const x = parseFloat($('sensX').value), y = parseFloat($('sensY').value);
+  $('sensXOut').textContent = x.toFixed(2);
+  $('sensYOut').textContent = y.toFixed(2);
+  clearTimeout(sensTimer);
+  sensTimer = setTimeout(async () => {
+    try {
+      await writeParams(withSens(dev.p, x, y));   // applies right away; "Save settings" keeps it
+      log(`Sensitivity ${x.toFixed(2)} horizontal, ${y.toFixed(2)} vertical (not saved yet — click Save settings).`);
+    } catch (err) { log(err.message); }
+  }, 250);
+}
+
 function fillSettings() {
   const p = dev.p;
   for (const f of NUM_FIELDS) $('s_' + f).value = +p[f].toFixed(3);
   const cal = !!(p.flags & FLAG.CALIBRATED);
+  const sens = getSens(p);
+  $('sensX').value = sens.x; $('sensY').value = sens.y;
+  $('sensXOut').textContent = sens.x.toFixed(2); $('sensYOut').textContent = sens.y.toFixed(2);
+  $('sensX').disabled = $('sensY').disabled = !cal;
   const e = edgesFromModel(p, p.screenW, p.screenH);
   for (const k of EDGE_FIELDS) {
     $('e_' + k).value = cal ? +e[k].toFixed(1) : '';
@@ -264,10 +348,12 @@ function settingsFromForm(p) {
 }
 
 async function applySettings() {
-  try {
+  await withFeedback($('applyBtn'), 'Saving…', async () => {
     await writeParams(settingsFromForm(dev.p));
-    log((await saveToFlash()) ? 'Settings saved to the device.' : 'Settings sent, but saving to flash failed.');
-  } catch (err) { log(err.message); }
+    if (!(await saveToFlash())) throw new Error('The device could not write its flash memory. Try again.');
+    log('Settings saved to the device.');
+    return 'Saved ✓';
+  });
 }
 
 // ---------------------------------------------------------------- stage (full-screen dot)
@@ -536,6 +622,7 @@ function paramsFromFit() {
   p.gainY = fit.gainY;
   p.gainXNeg = fit.gainXNeg;
   p.gainYNeg = fit.gainYNeg;
+  p.spare = 0;  // gains above are exactly the calibration (sensitivity 1.00)
   // Learned from how you hold still and how you move:
   p.smoothing = fit.learned.smoothing;
   p.deadzoneDeg = fit.learned.deadzoneDeg;
@@ -546,7 +633,7 @@ function paramsFromFit() {
   p.pxPerCount = cursor.pxPerCount;
   p.flags = (p.flags | FLAG.CALIBRATED) & ~FLAG.ABS;
   if (cursor.absOk) p.flags |= FLAG.ABS;
-  return p;
+  return withSens(p, DEFAULT_SENS, DEFAULT_SENS);  // start slower than the raw calibration
 }
 
 // Shows a center dot for `ms` and returns the mean head angles while it was shown.
@@ -578,7 +665,8 @@ async function livePreview() {
     stage.dot(0, 0, true);
     const ring = $('preview');
     ring.style.display = 'block';
-    const m = fit;
+    // same speed as what Save writes (calibration x the starting sensitivity)
+    const m = { ...fit, gainX: fit.gainX * DEFAULT_SENS, gainXNeg: fit.gainXNeg * DEFAULT_SENS, gainY: fit.gainY * DEFAULT_SENS, gainYNeg: fit.gainYNeg * DEFAULT_SENS };
     let sx = 0, sy = 0;
     streamListener = (dv) => {
       const q = [dv.getInt16(2, true), dv.getInt16(4, true), dv.getInt16(6, true), dv.getInt16(8, true)].map((v) => v / 32767);
@@ -620,10 +708,12 @@ async function saveCalibration() {
     await exitFullscreen();
     await readParams();
     log(ok ? 'Calibration saved to the device. You can close this page; the glasses keep it.' : 'Sending worked, but saving to flash failed. Try Save again.');
+    toast(ok ? 'Calibration saved ✓' : 'Saving failed ✗', ok);
     $('resultCard').hidden = true;
   } catch (err) {
     await exitFullscreen();
     log(`Save failed: ${err.message}`);
+    toast('Saving failed ✗', false);
   }
 }
 
@@ -726,6 +816,8 @@ $('redoBtn').onclick = runCalibration;
 $('tryBtn').onclick = livePreview;
 $('saveCalBtn').onclick = saveCalibration;
 $('applyBtn').onclick = applySettings;
+$('sensX').oninput = onSensInput;
+$('sensY').oninput = onSensInput;
 $('checkBtn').onclick = toggleCheck;
 async function setPinFlag(on) {
   const p = structuredClone(await readParams());
@@ -763,7 +855,11 @@ $('dfuBtn').onclick = async () => {
   await command(CMD.DFU_ONCE);
   log('Restarting in update mode. Now send the update from the nRF Connect app (see the README).');
 };
-$('recenterBtn').onclick = async () => { await command(CMD.RECENTER); log('Recentered. Click "Save settings" to keep the new up/down center after a restart.'); };
+$('recenterBtn').onclick = () => withFeedback($('recenterBtn'), 'Centering…', async () => {
+  const r = await recenterNow();
+  log('Recentered: where your head points now is the screen center. Click "Save settings" to keep the new up/down center after a restart.');
+  return r;
+});
 $('resetBtn').onclick = async () => {
   if (!confirm('Reset all settings, including the calibration, to defaults?')) return;
   await command(CMD.RESET);

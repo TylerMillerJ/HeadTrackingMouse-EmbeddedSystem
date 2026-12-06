@@ -53,7 +53,7 @@ static const char* DEVICE_NAME = "HeadMouse";
 // Firmware version. The web page compares this with the newest version it knows about.
 // Bump it (and LATEST_FIRMWARE in web/app.js) with every firmware change.
 static const uint8_t FW_MAJOR = 2;
-static const uint8_t FW_MINOR = 4;
+static const uint8_t FW_MINOR = 5;
 
 // ---------------------------------------------------------------- timing
 static const uint32_t ACTIVE_PERIOD_MS  = 10;    // 100 Hz while moving
@@ -286,9 +286,9 @@ static void sendAbs(float xPx, float yPx) {
 //                         uint16 time ms, int16 qw,qx,qy,qz (x32767),
 //                         int16 gyro x,y,z after bias (0.1 deg/s) for the page's sensor check
 // Params  : 6e400203-...  read/write, 92 bytes (struct Params)
-// Status  : 6e400204-...  read/notify, 6 bytes: mode (0 normal, 1 calibrating), params.flags,
+// Status  : 6e400204-...  read/notify, 7 bytes: mode (0 normal, 1 calibrating), params.flags,
 //                         last save result (0 none, 1 ok, 2 failed), bias capture counter,
-//                         firmware version major, minor
+//                         firmware version major, minor, recenter counter
 #define HM_UUID(b) { 0x01, 0xf0, 0xa1, 0xc0, 0xb1, 0x48, 0x4e, 0x9d, 0x2b, 0x4f, 0x3c, 0x8a, b, 0x02, 0x40, 0x6e }
 static const uint8_t UUID_SVC[16]    = HM_UUID(0x00);
 static const uint8_t UUID_CTRL[16]   = HM_UUID(0x01);
@@ -332,6 +332,7 @@ static volatile bool pinPending = false;
 static char pendingPin[7] = {0};
 static uint8_t  saveResult = 0;
 static uint8_t  biasCounter = 0;
+static uint8_t  recenterCounter = 0;  // goes up by one every time a recenter really happens
 
 // Test moves are queued from the BLE callback and sent from loop().
 static volatile bool     testRelPending = false;
@@ -341,7 +342,7 @@ static volatile bool     testAbsPending = false;
 static volatile uint16_t testAbsX = 0, testAbsY = 0;
 
 static void publishStatus() {
-  uint8_t s[6] = { (uint8_t)(calibrating ? 1 : 0), params.flags, saveResult, biasCounter, FW_MAJOR, FW_MINOR };
+  uint8_t s[7] = { (uint8_t)(calibrating ? 1 : 0), params.flags, saveResult, biasCounter, FW_MAJOR, FW_MINOR, recenterCounter };
   statusChr.write(s, sizeof(s));
   statusChr.notify(s, sizeof(s));
 }
@@ -351,7 +352,7 @@ static void onCtrlWrite(uint16_t, BLECharacteristic*, uint8_t* d, uint16_t len) 
   switch (d[0]) {
     case CMD_ENTER_CALIBRATE: calibrating = true;  publishStatus(); break;
     case CMD_EXIT_CALIBRATE:  calibrating = false; resetPointerRequested = true; publishStatus(); break;
-    case CMD_SAVE:            saveRequested = true; break;
+    case CMD_SAVE:            saveResult = 0; publishStatus(); saveRequested = true; break;  // 0 = busy, then 1 ok / 2 failed
     case CMD_RESET_DEFAULTS:
       params = defaultParams();
       paramsChr.write(&params, sizeof(params));
@@ -416,7 +417,7 @@ static void setupSettingsService() {
 
   statusChr.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
   statusChr.setPermission(sec, SECMODE_NO_ACCESS);
-  statusChr.setFixedLen(6);
+  statusChr.setFixedLen(7);
   statusChr.begin();
   publishStatus();
 }
@@ -639,6 +640,8 @@ static void recenter() {
   else { beliefX = cx; beliefY = cy; }
   pstate = PS_ENGAGED;
   lastMotionAt = millis();
+  recenterCounter++;
+  publishStatus();
   blink(LED_BLUE, 60);
 }
 

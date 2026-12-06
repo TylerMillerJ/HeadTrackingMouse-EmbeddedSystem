@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HeadMouse calibration</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <main id="home">
+    <h1>HeadMouse</h1>
+
+    <section id="unsupported" class="card warn" hidden>
+      <h2>This browser can't talk to Bluetooth devices</h2>
+      <p>Open this page in <b>Chrome</b> or <b>Edge</b> on a computer (Windows, macOS, Linux or ChromeOS).
+         Firefox and Safari don't support Web Bluetooth.</p>
+    </section>
+
+    <section class="card">
+      <div class="status-row">
+        <span id="statusDot" class="dot off"></span>
+        <span id="statusText">Not connected. Click Connect and pick HeadMouse.</span>
+      </div>
+      <div class="buttons">
+        <button id="connectBtn" class="primary">Connect</button>
+        <button id="disconnectBtn" hidden>Disconnect</button>
+      </div>
+      <p class="hint">Pair HeadMouse in your computer's Bluetooth settings first, so it works as a mouse.
+         This page only changes its settings. Nothing needs to stay open after you save.</p>
+    </section>
+
+    <section id="calCard" class="card" hidden>
+      <h2>Calibration</h2>
+      <p id="calState"></p>
+      <ol class="steps">
+        <li>Put the glasses on and sit how you normally sit.</li>
+        <li>Keep your hand off the mouse until it finishes (about 80 seconds).</li>
+        <li>Follow the dot by turning your <b>head</b>, like pointing your nose at it.</li>
+      </ol>
+      <div class="buttons"><button id="beginBtn" class="primary">Begin calibration</button></div>
+    </section>
+
+    <section id="resultCard" class="card" hidden>
+      <h2>Result</h2>
+      <p id="resultText"></p>
+      <canvas id="resultPlot" width="640" height="360"></canvas>
+      <p class="hint">Grey dots: where the dot was. Blue dots: where your head pointed according to the new calibration.</p>
+      <div class="buttons">
+        <button id="tryBtn">Try it (live preview)</button>
+        <button id="saveCalBtn" class="primary">Save to device</button>
+        <button id="redoBtn">Redo</button>
+      </div>
+    </section>
+
+    <section id="settingsCard" class="card" hidden>
+      <h2>Settings on the device</h2>
+      <div class="grid">
+        <label>Smoothing (0 to 0.95)<input id="s_smoothing" type="number" step="0.05" min="0" max="0.95"></label>
+        <label>Jitter deadzone (degrees)<input id="s_deadzoneDeg" type="number" step="0.05" min="0" max="5"></label>
+        <label>Wake angle after resting (degrees)<input id="s_wakeDeg" type="number" step="0.5" min="0" max="30"></label>
+        <label>Rest after head is still for (s)<input id="s_restAfterS" type="number" step="0.1" min="0" max="30"></label>
+        <label>Snap back to calibration after resting for (s)<input id="s_resyncAfterS" type="number" step="0.5" min="0" max="300"></label>
+        <label class="check"><input id="f_abs" type="checkbox"> Snap back with an absolute move</label>
+        <label class="check"><input id="f_edge" type="checkbox"> Re-sync at screen edges</label>
+        <label class="check"><input id="f_bias" type="checkbox"> Auto gyro drift correction</label>
+        <label>Sensitivity value 1 (reserved)<input id="s_sens0" type="number" step="any"></label>
+        <label>Sensitivity value 2 (reserved)<input id="s_sens1" type="number" step="any"></label>
+        <label>Sensitivity value 3 (reserved)<input id="s_sens2" type="number" step="any"></label>
+        <label>Sensitivity value 4 (reserved)<input id="s_sens3" type="number" step="any"></label>
+      </div>
+      <p id="calInfo" class="hint"></p>
+      <div class="buttons">
+        <button id="applyBtn" class="primary">Save settings</button>
+        <button id="recenterBtn">Recenter (look at screen center first)</button>
+        <button id="resetBtn">Reset to defaults</button>
+      </div>
+    </section>
+
+    <p id="log" class="log"></p>
+  </main>
+
+  <div id="stage" hidden>
+    <div id="target"></div>
+    <div id="preview"></div>
+    <div id="prompt"></div>
+    <div id="progress"><div id="progressBar"></div></div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

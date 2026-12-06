@@ -1,0 +1,35 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; color: #1d2330; }
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { margin: 0 0 16px; font-size: 28px; }
+h2 { margin: 0 0 8px; font-size: 19px; }
+.card { background: #fff; border: 1px solid #dfe2e8; border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; }
+.card.warn { border-color: #e0a100; background: #fff8e1; }
+.status-row { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+.dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+.dot.off { background: #c9302c; }
+.dot.on { background: #2e9d4f; }
+.dot.busy { background: #e0a100; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+button { font: inherit; padding: 8px 14px; border-radius: 7px; border: 1px solid #b9bfca; background: #fff; cursor: pointer; }
+button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+button:disabled { opacity: 0.5; cursor: default; }
+.hint { color: #5b6475; font-size: 14px; }
+.steps { padding-left: 20px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 16px; }
+.grid label { display: flex; flex-direction: column; font-size: 14px; gap: 4px; }
+.grid label.check { flex-direction: row; align-items: center; gap: 8px; }
+.grid input[type=number] { font: inherit; padding: 6px 8px; border: 1px solid #b9bfca; border-radius: 6px; }
+canvas { width: 100%; height: auto; background: #111827; border-radius: 8px; }
+.log { font: 13px/1.4 ui-monospace, monospace; color: #5b6475; white-space: pre-wrap; }
+
+#stage { position: fixed; inset: 0; background: #0b0f19; cursor: none; z-index: 10; }
+#target { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%;
+          z-index: 2; background: #ffcc00; box-shadow: 0 0 0 4px rgba(255, 204, 0, 0.25); }
+#target.small { width: 10px; height: 10px; margin: -5px 0 0 -5px; }
+#preview { position: absolute; width: 34px; height: 34px; margin: -17px 0 0 -17px; border-radius: 50%;
+           border: 3px solid #60a5fa; display: none; }
+#prompt { position: absolute; left: 50%; top: 18%; transform: translateX(-50%); color: #e5e7eb;
+          font-size: 22px; text-align: center; pointer-events: none; max-width: 80%; }
+#progress { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: #1f2937; }
+#progressBar { height: 100%; width: 0; background: #2563eb; }

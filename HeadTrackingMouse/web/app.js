@@ -9,7 +9,9 @@ const FLAG = { CALIBRATED: 1, ABS: 2, EDGE: 4, BIAS: 8, PIN: 16 };
 const PARAMS_VERSION = 3;
 const PARAMS_SIZE = 92;
 // Newest firmware version. Keep equal to FW_MAJOR/FW_MINOR in HeadMouse.ino.
-const LATEST_FIRMWARE = [2, 3];
+const LATEST_FIRMWARE = [2, 4];
+// Oldest firmware with the settings layout this page uses.
+const MIN_FIRMWARE = [2, 2];
 
 // Float fields in struct order. fwd and gyroBias are 3 floats.
 const FLOAT_FIELDS = [
@@ -118,15 +120,9 @@ async function connect() {
     dev.params = await svc.getCharacteristic(PARAMS);
     dev.status = await svc.getCharacteristic(STATUS);
     dev.status.addEventListener('characteristicvaluechanged', (e) => { dev.st = parseStatus(e.target.value); });
-    try {
-      await step('4/5 Turning on status updates', dev.status.startNotifications(), 8000);
-      dev.statusNotify = true;
-    } catch (err) {
-      // Not fatal: the page reads the status directly instead.
-      dev.statusNotify = false;
-      console.warn('status notifications failed', err);
-      if (!device.gatt.connected) throw err;
-    }
+    // Status is read directly when needed instead of subscribing to it: on Linux, subscribing at
+    // this point was where the link dropped.
+    dev.statusNotify = false;
     dev.st = parseStatus(await step('4/5 Reading status', retryOnce(() => dev.status.readValue())));
     dev.stream.addEventListener('characteristicvaluechanged', (e) => streamListener && streamListener(e.target.value));
     await step('5/5 Reading the settings', retryOnce(() => readParams()), 15000);
@@ -141,9 +137,10 @@ async function connect() {
       (old ? ` Firmware update available (newest is ${LATEST_FIRMWARE.join('.')}); see the README.` : ''));
     showConnected(true);
     updateCalState();
-    if (old) {
+    const tooOld = fw[0] < MIN_FIRMWARE[0] || (fw[0] === MIN_FIRMWARE[0] && fw[1] < MIN_FIRMWARE[1]);
+    if (tooOld) {
       $('calCard').hidden = $('settingsCard').hidden = $('checkCard').hidden = $('securityCard').hidden = true;
-      log(`This page needs firmware ${LATEST_FIRMWARE.join('.')}. Run the update command, then connect again.`);
+      log(`This page needs firmware ${MIN_FIRMWARE.join('.')} or newer. Run the update command, then connect again.`);
     }
   } catch (err) {
     setStatus('off', 'Not connected. Click Connect and pick HeadMouse.');

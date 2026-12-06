@@ -53,7 +53,7 @@ static const char* DEVICE_NAME = "HeadMouse";
 // Firmware version. The web page compares this with the newest version it knows about.
 // Bump it (and LATEST_FIRMWARE in web/app.js) with every firmware change.
 static const uint8_t FW_MAJOR = 2;
-static const uint8_t FW_MINOR = 3;
+static const uint8_t FW_MINOR = 4;
 
 // ---------------------------------------------------------------- timing
 static const uint32_t ACTIVE_PERIOD_MS  = 10;    // 100 Hz while moving
@@ -442,7 +442,18 @@ static void startAdvertising() {
   Bluefruit.Advertising.start(0);
 }
 
+// Connection log on the USB serial port (arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200).
+static void logLine(const char* a, int v = -1) {
+  Serial.print(millis()); Serial.print(" ms  "); Serial.print(a);
+  if (v >= 0) { Serial.print(" 0x"); Serial.print(v, HEX); }
+  Serial.println();
+}
+
+static void onSecured(uint16_t) { logLine("link encrypted"); }
+static void onPairComplete(uint16_t, uint8_t status) { logLine("pairing finished, status (0 = ok)", status); }
+
 static void onConnect(uint16_t) {
+  logLine("connected");
   // Keep advertising while connected, so the browser's device picker can still find the device
   // (Chrome on Windows only lists devices that are advertising). The browser then shares the
   // computer's existing connection.
@@ -450,7 +461,8 @@ static void onConnect(uint16_t) {
   resetPointerRequested = true;
 }
 
-static void onDisconnect(uint16_t, uint8_t) {
+static void onDisconnect(uint16_t, uint8_t reason) {
+  logLine("disconnected, reason", reason);
   calibrating = false;  // never stay in calibrate mode without the page
 }
 
@@ -843,6 +855,8 @@ void setup() {
   Bluefruit.Periph.setConnInterval(6, 12);       // 7.5-15 ms
   Bluefruit.Periph.setConnectCallback(onConnect);
   Bluefruit.Periph.setDisconnectCallback(onDisconnect);
+  Bluefruit.Security.setSecuredCallback(onSecured);
+  Bluefruit.Security.setPairCompleteCallback(onPairComplete);
 
   if (dfuThisStart) bledfu.begin();  // must be the first service
   bledis.setManufacturer("DIY");

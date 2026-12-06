@@ -161,6 +161,7 @@ async function connect() {
 }
 
 function onDisconnected() {
+  dev.streamOn = false;
   setStatus('off', 'Disconnected. Click Connect to connect again.');
   showConnected(false);
   if (run.active) run.abort('The device disconnected.');
@@ -174,6 +175,20 @@ function parseStatus(dv) {
 
 async function command(...bytes) {
   await dev.ctrl.writeValueWithResponse(new Uint8Array(bytes));
+}
+
+// Sensor data (the stream) only arrives after subscribing to it. Done once per connection, right
+// before it is first needed.
+async function enterCalibrate() {
+  if (!dev.streamOn) {
+    let timer;
+    await Promise.race([
+      retryOnce(() => dev.stream.startNotifications()),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('Turning on sensor data took longer than 10 s.')), 10000); }),
+    ]).finally(() => clearTimeout(timer));
+    dev.streamOn = true;
+  }
+  await command(CMD.ENTER);
 }
 
 async function readParams() {
@@ -403,7 +418,7 @@ async function runCalibration() {
   const samples = [];
   try {
     await enterFullscreen();
-    await command(CMD.ENTER);
+    await enterCalibrate();
     const cursor = await cursorTest();
 
     streamListener = (dv) => {
@@ -442,6 +457,10 @@ async function runCalibration() {
         });
       }
       elapsed += step.dur;
+      if (step.kind === 'still' && samples.length < 50) {
+        throw new Error(`No sensor data arrived during the first ${step.dur / 1000} s (${samples.length} samples). ` +
+          'Disconnect, click Connect again, and retry. If it happens again, send Claude this message.');
+      }
     }
     streamListener = null;
     stage.prompt('Calculating...');
@@ -553,7 +572,7 @@ async function livePreview() {
   const { fit } = lastResult;
   await enterFullscreen();
   try {
-    await command(CMD.ENTER);
+    await enterCalibrate();
     const c = await centerCapture(fit.fwd, 1500, 'Look at the dot.');
     stage.prompt('The blue ring is where your head points. Press Esc or click to stop.');
     stage.dot(0, 0, true);
@@ -589,7 +608,7 @@ async function saveCalibration() {
     await readParams();  // pick up the gyro bias the device measured during calibration
     const p = paramsFromFit();
     await enterFullscreen();
-    await command(CMD.ENTER);
+    await enterCalibrate();
     stage.prompt('Look at the dot. Saving...');
     stage.dot(0, 0);
     await writeParams(p);
@@ -625,7 +644,7 @@ async function toggleCheck() {
   let ref = null;
   checking = true;
   $('checkBtn').textContent = 'Stop sensor check';
-  await command(CMD.ENTER);
+  await enterCalibrate();
   let last = 0;
   streamListener = (dv) => {
     const q = [dv.getInt16(2, true), dv.getInt16(4, true), dv.getInt16(6, true), dv.getInt16(8, true)].map((v) => v / 32767);

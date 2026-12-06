@@ -99,7 +99,7 @@ When the board starts, the blue LED turns on for a moment and then goes off. It 
 
 From firmware 2.2 on, the glasses accept firmware updates over Bluetooth, so you don't need the USB port once it is in the case. The web page shows "Firmware update available" when the glasses have an older version than the page knows about.
 
-The first update to 2.2 has to go over USB. After that:
+The first update to 2.2 or later has to go over USB. After that:
 
 1. Build the update file on the computer:
    ```
@@ -115,17 +115,18 @@ Updating straight from the web page is planned for later.
 
 ## Pairing PIN (protection against strangers)
 
-- A computer has to type the 6-digit PIN once when it pairs. The default is **123456**. Change it on the web page under **Pairing PIN and updates**. Computers that are already paired stay paired.
-- Without pairing, nobody can read or change the settings or calibration. Firmware updates over Bluetooth are only possible during the one start after you click **Turn on Bluetooth update mode** on the page.
+- The PIN is **off** by default. Turn it on (and pick the 6 digits) on the web page under **Pairing PIN and updates**. After that, a computer has to type the PIN once when it pairs. After turning it on, remove HeadMouse from your Bluetooth settings and pair again with the PIN.
+- With the PIN on, a computer that didn't pair with the PIN can't read or change the settings or calibration. Firmware updates over Bluetooth are only possible during the one start after you click **Turn on Bluetooth update mode** on the page.
 - What it does not stop: a nearby device can still see that HeadMouse exists. A device that pairs without typing a PIN (one with no keyboard or screen) might still receive the mouse movements, but it can't change anything. If you lose track of who is paired, click **Forget all paired computers**.
-- **Forgot the PIN?** Plug the glasses into the computer with USB and run `arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200`. Type `resetpin` and press Enter. The PIN goes back to 123456 and all pairings are forgotten. This only works over the cable. I haven't tested this update path on your board yet; if step 4 fails, the USB method still works.
+- **Forgot the PIN?** Plug the glasses into the computer with USB and run `arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200`. Type `resetpin` and press Enter. The PIN is turned off and all pairings are forgotten. This only works over the cable. Use the same steps if the glasses won't stay connected after turning the PIN on. I haven't tested this update path on your board yet; if step 4 fails, the USB method still works.
 
 ## Step 2: Pair it as a mouse
 
 1. Open your computer's Bluetooth settings.
    - Windows: **Settings > Bluetooth & devices > Add device > Bluetooth**.
    - macOS: **System Settings > Bluetooth**, then click **Connect** next to HeadMouse.
-2. Pick **HeadMouse**. The computer asks for a PIN. The default PIN is **123456** (change it on the web page later). It then shows up as a mouse.
+2. Pick **HeadMouse**. It shows up as a mouse. (No PIN is needed unless you turned the PIN on from the web page.)
+   - Linux with `bluetoothctl`: `bluetoothctl remove <address>` for an old entry, then `bluetoothctl scan on`, and when HeadMouse shows up: `bluetoothctl pair <address>`, `bluetoothctl trust <address>`, `bluetoothctl connect <address>`.
 3. If you paired an older HeadMouse firmware before, **remove the device first and pair again**. The new firmware has a different mouse layout, and the computer remembers the old one.
 4. Turn off pointer acceleration, because the device already does its own math:
    - Windows: **Settings > Bluetooth & devices > Mouse > Additional mouse settings > Pointer Options**, uncheck **Enhance pointer precision**.

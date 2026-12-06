@@ -123,15 +123,18 @@
 
     <section id="securityCard" class="card" hidden>
       <h2>Pairing PIN and updates</h2>
-      <p class="hint">A computer must type this 6-digit PIN once when it pairs with HeadMouse. Without pairing, nobody can
-         change the settings. The default PIN is 123456; change it here. Computers that are already paired stay paired.</p>
+      <p id="pinState"></p>
+      <p class="hint">With the PIN on, a computer must type the 6-digit PIN once when it pairs, and without that pairing nobody
+         can read or change the settings. It is off by default. After turning it on, remove HeadMouse from your Bluetooth
+         settings and pair again with the PIN.</p>
       <div class="settings">
-        <label><span class="name">New PIN (6 digits)</span>
+        <label><span class="name">PIN (6 digits)</span>
           <input id="pinInput" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="123456">
           <span class="desc">The glasses restart after the change, so this page disconnects. Click Connect again afterwards.</span></label>
       </div>
       <div class="buttons">
-        <button id="pinBtn" class="primary">Set PIN</button>
+        <button id="pinBtn" class="primary">Turn on PIN / change PIN</button>
+        <button id="pinOffBtn">Turn off PIN</button>
         <button id="forgetBtn">Forget all paired computers</button>
         <button id="dfuBtn">Turn on Bluetooth update mode</button>
       </div>

@@ -4,12 +4,12 @@ import { fitModel, headAngles, modelPoint, wrapPi, DEG, edgesFromModel, gainsFro
 // ---------------------------------------------------------------- BLE protocol (matches firmware)
 const uuid = (n) => `6e4002${n.toString(16).padStart(2, '0')}-8a3c-4f2b-9d4e-48b1c0a1f001`;
 const SVC = uuid(0x00), CTRL = uuid(0x01), STREAM = uuid(0x02), PARAMS = uuid(0x03), STATUS = uuid(0x04);
-const CMD = { ENTER: 1, EXIT: 2, SAVE: 3, RESET: 4, BIAS: 5, RECENTER: 6, TEST_REL: 7, TEST_ABS: 8, DFU_ONCE: 9, SET_PIN: 10, FORGET: 11 };
-const FLAG = { CALIBRATED: 1, ABS: 2, EDGE: 4, BIAS: 8 };
+const CMD = { ENTER: 1, EXIT: 2, SAVE: 3, RESET: 4, BIAS: 5, RECENTER: 6, TEST_REL: 7, TEST_ABS: 8, DFU_ONCE: 9, SET_PIN: 10, FORGET: 11, RESTART: 12 };
+const FLAG = { CALIBRATED: 1, ABS: 2, EDGE: 4, BIAS: 8, PIN: 16 };
 const PARAMS_VERSION = 3;
 const PARAMS_SIZE = 92;
 // Newest firmware version. Keep equal to FW_MAJOR/FW_MINOR in HeadMouse.ino.
-const LATEST_FIRMWARE = [2, 2];
+const LATEST_FIRMWARE = [2, 3];
 
 // Float fields in struct order. fwd and gyroBias are 3 floats.
 const FLOAT_FIELDS = [
@@ -101,7 +101,7 @@ async function connect() {
     updateCalState();
     if (old) {
       $('calCard').hidden = $('settingsCard').hidden = $('checkCard').hidden = $('securityCard').hidden = true;
-      log('This page needs firmware 2.2. Run the update command, then connect again.');
+      log(`This page needs firmware ${LATEST_FIRMWARE.join('.')}. Run the update command, then connect again.`);
     }
   } catch (err) {
     setStatus('off', 'Not connected. Click Connect and pick HeadMouse.');
@@ -180,6 +180,7 @@ function fillSettings() {
   $('f_edge').checked = !!(p.flags & FLAG.EDGE);
   $('f_bias').checked = !!(p.flags & FLAG.BIAS);
   updateCalState();
+  $('pinState').textContent = (p.flags & FLAG.PIN) ? 'The PIN is ON: computers must type it to pair.' : 'The PIN is OFF: any computer can pair without a PIN.';
 }
 
 function settingsFromForm(p) {
@@ -190,7 +191,7 @@ function settingsFromForm(p) {
     for (const k of EDGE_FIELDS) e[k] = Math.min(60, Math.max(2, parseFloat($('e_' + k).value) || 15));
     Object.assign(q, gainsFromEdges(p, p.screenW, p.screenH, e));
   }
-  q.flags = (p.flags & FLAG.CALIBRATED) |
+  q.flags = (p.flags & (FLAG.CALIBRATED | FLAG.PIN)) |
     ($('f_abs').checked ? FLAG.ABS : 0) | ($('f_edge').checked ? FLAG.EDGE : 0) | ($('f_bias').checked ? FLAG.BIAS : 0);
   return q;
 }
@@ -608,12 +609,31 @@ $('tryBtn').onclick = livePreview;
 $('saveCalBtn').onclick = saveCalibration;
 $('applyBtn').onclick = applySettings;
 $('checkBtn').onclick = toggleCheck;
+async function setPinFlag(on) {
+  const p = structuredClone(await readParams());
+  p.flags = on ? (p.flags | FLAG.PIN) : (p.flags & ~FLAG.PIN);
+  await writeParams(p);
+  if (!(await saveToFlash())) throw new Error('Saving to the device failed.');
+}
 $('pinBtn').onclick = async () => {
   const pin = $('pinInput').value.trim();
   if (!/^[0-9]{6}$/.test(pin)) { log('The PIN must be exactly 6 digits.'); return; }
-  if (!confirm(`Set the pairing PIN to ${pin}? Write it down. The glasses restart.`)) return;
-  await command(CMD.SET_PIN, ...[...pin].map((c) => c.charCodeAt(0)));
-  log(`PIN set to ${pin}. The glasses are restarting; click Connect again in a few seconds.`);
+  if (!confirm(`Turn on the pairing PIN ${pin}? Write it down. The glasses restart, and then you must remove HeadMouse ` +
+               `from your Bluetooth settings and pair again, typing ${pin} when asked.`)) return;
+  try {
+    await setPinFlag(true);
+    await command(CMD.SET_PIN, ...[...pin].map((c) => c.charCodeAt(0)));  // saves the PIN and restarts
+    log(`PIN ${pin} is on. Remove HeadMouse from Bluetooth settings, pair again with ${pin}, then click Connect. ` +
+        'If pairing fails, turn the PIN off over USB with "resetpin" (see the README).');
+  } catch (err) { log(err.message); }
+};
+$('pinOffBtn').onclick = async () => {
+  if (!confirm('Turn the pairing PIN off? The glasses restart.')) return;
+  try {
+    await setPinFlag(false);
+    await command(CMD.RESTART);
+    log('PIN is off. The glasses are restarting; click Connect again in a few seconds.');
+  } catch (err) { log(err.message); }
 };
 $('forgetBtn').onclick = async () => {
   if (!confirm('Forget every paired computer? You will have to remove HeadMouse from your Bluetooth settings and pair again with the PIN.')) return;

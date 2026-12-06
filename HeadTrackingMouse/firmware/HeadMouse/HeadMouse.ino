@@ -16,8 +16,8 @@
 //   - Sends that point to the computer as a normal Bluetooth mouse (no driver). It moves the cursor
 //     with RELATIVE reports, so a physical mouse can still move the cursor too. See
 //     "Sharing the cursor with a physical mouse" below.
-//   - Pairing needs a 6-digit PIN (default 123456, change it on the web page). The settings service
-//     only works over a paired, encrypted link.
+//   - Optional pairing PIN (off by default; turn it on from the web page). With it on, the settings
+//     service only works over a link that was paired with the PIN.
 //   - A BLE settings service lets the web calibration page stream orientation, run tests, and write
 //     settings. Settings are saved to internal flash with a CRC and used on every start.
 //   - No button. Power comes from USB or from the battery through an on/off switch.
@@ -53,7 +53,7 @@ static const char* DEVICE_NAME = "HeadMouse";
 // Firmware version. The web page compares this with the newest version it knows about.
 // Bump it (and LATEST_FIRMWARE in web/app.js) with every firmware change.
 static const uint8_t FW_MAJOR = 2;
-static const uint8_t FW_MINOR = 2;
+static const uint8_t FW_MINOR = 3;
 
 // ---------------------------------------------------------------- timing
 static const uint32_t ACTIVE_PERIOD_MS  = 10;    // 100 Hz while moving
@@ -69,6 +69,7 @@ enum ParamFlags : uint8_t {
   FLAG_ABS_SYNC   = 1 << 1,  // use an absolute report to re-sync after the head rested
   FLAG_EDGE_SYNC  = 1 << 2,  // push against screen edges to re-sync
   FLAG_AUTO_BIAS  = 1 << 3,  // keep updating the gyro bias while the head is perfectly still
+  FLAG_PIN        = 1 << 4,  // require the PIN to pair (off by default; turn on from the page)
 };
 
 struct __attribute__((packed)) Params {
@@ -196,8 +197,8 @@ static bool saveSettings() {
 }
 
 // ---------------------------------------------------------------- pairing PIN and update mode
-// Pairing PIN: a computer has to type it once when it pairs. Without pairing nobody can read or
-// change the settings. Change it from the web page. Forgot it? See "resetpin" in loop().
+// Pairing PIN (only used when FLAG_PIN is on): a computer has to type it once when it pairs.
+// Without that pairing nobody can read or change the settings. Set it from the web page. Forgot it? See "resetpin" in loop().
 static const char* DEFAULT_PIN = "123456";
 static const char* PIN_PATH = "/pin.txt";
 static const char* DFU_ONCE_PATH = "/dfu_once";
@@ -307,6 +308,7 @@ enum Command : uint8_t {
   CMD_DFU_ONCE        = 0x09,  // restart with the Bluetooth update service turned on, for one start only
   CMD_SET_PIN         = 0x0A,  // args: 6 ASCII digits. New pairing PIN; the device restarts
   CMD_FORGET_PAIRINGS = 0x0B,  // forget every paired computer; the device restarts
+  CMD_RESTART         = 0x0C,  // restart (needed after turning the PIN on or off)
 };
 
 BLEDfu            bledfu;   // firmware updates over Bluetooth; only turned on for one start after CMD_DFU_ONCE
@@ -325,6 +327,7 @@ static volatile bool biasRequested = false;
 static volatile bool resetPointerRequested = false;
 static volatile bool dfuOnceRequested = false;
 static volatile bool forgetRequested = false;
+static volatile bool restartRequested = false;
 static volatile bool pinPending = false;
 static char pendingPin[7] = {0};
 static uint8_t  saveResult = 0;
@@ -361,6 +364,7 @@ static void onCtrlWrite(uint16_t, BLECharacteristic*, uint8_t* d, uint16_t len) 
       break;
     case CMD_DFU_ONCE:        dfuOnceRequested = true; break;
     case CMD_FORGET_PAIRINGS: forgetRequested = true; break;
+    case CMD_RESTART:         restartRequested = true; break;
     case CMD_SET_PIN:
       if (len >= 7) {
         bool ok = true;
@@ -388,28 +392,30 @@ static void onParamsWrite(uint16_t, BLECharacteristic* chr, uint8_t* data, uint1
 }
 
 static void setupSettingsService() {
+  // With the PIN on, the settings only work over a link that was paired with the PIN.
+  const SecureMode_t sec = (params.flags & FLAG_PIN) ? SECMODE_ENC_WITH_MITM : SECMODE_OPEN;
   setSvc.begin();
 
   ctrlChr.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP);
-  ctrlChr.setPermission(SECMODE_NO_ACCESS, SECMODE_ENC_WITH_MITM);
+  ctrlChr.setPermission(SECMODE_NO_ACCESS, sec);
   ctrlChr.setMaxLen(8);
   ctrlChr.setWriteCallback(onCtrlWrite);
   ctrlChr.begin();
 
   streamChr.setProperties(CHR_PROPS_NOTIFY);
-  streamChr.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
+  streamChr.setPermission(sec, SECMODE_NO_ACCESS);
   streamChr.setFixedLen(16);
   streamChr.begin();
 
   paramsChr.setProperties(CHR_PROPS_READ | CHR_PROPS_WRITE);
-  paramsChr.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM);
+  paramsChr.setPermission(sec, sec);
   paramsChr.setFixedLen(sizeof(Params));
   paramsChr.setWriteCallback(onParamsWrite);
   paramsChr.begin();
   paramsChr.write(&params, sizeof(params));
 
   statusChr.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
-  statusChr.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
+  statusChr.setPermission(sec, SECMODE_NO_ACCESS);
   statusChr.setFixedLen(6);
   statusChr.begin();
   publishStatus();
@@ -821,7 +827,18 @@ void setup() {
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);  // larger MTU so the 92-byte params fit in one write
   Bluefruit.begin(2, 0);                         // 2 links so advertising can continue while connected
   Bluefruit.setTxPower(0);
-  Bluefruit.Security.setPIN(devicePin);  // computers must enter this PIN to pair
+  {
+    // First start of 2.3: forget pairings made by older firmware. Old pairings were the cause of
+    // the instant disconnects after updating to 2.2.
+    File f(InternalFS);
+    if (!f.open("/bonds_v23", FILE_O_READ)) {
+      Bluefruit.Periph.clearBonds();
+      if (f.open("/bonds_v23", FILE_O_WRITE)) { f.write((const uint8_t*)"1", 1); f.close(); }
+    } else {
+      f.close();
+    }
+  }
+  if (params.flags & FLAG_PIN) Bluefruit.Security.setPIN(devicePin);  // computers must enter this PIN to pair
   Bluefruit.setName(DEVICE_NAME);
   Bluefruit.Periph.setConnInterval(6, 12);       // 7.5-15 ms
   Bluefruit.Periph.setConnectCallback(onConnect);
@@ -856,6 +873,7 @@ void loop() {
     blink(ok ? LED_GREEN : LED_RED, 300);
     if (ok) restartDevice();
   }
+  if (restartRequested) { restartRequested = false; restartDevice(); }
   if (forgetRequested) {
     forgetRequested = false;
     Bluefruit.Periph.clearBonds();
@@ -869,7 +887,7 @@ void loop() {
   }
 
   // Recovery over USB (needs the cable, so it is safe): open a serial monitor at 115200 and type
-  // resetpin  -> PIN back to 123456 and all pairings forgotten.
+  // resetpin  -> PIN turned off and back to 123456, all pairings forgotten.
   static char line[16];
   static uint8_t lineLen = 0;
   while (Serial.available()) {
@@ -878,8 +896,10 @@ void loop() {
       line[lineLen] = 0;
       if (strcmp(line, "resetpin") == 0) {
         InternalFS.remove(PIN_PATH);
+        params.flags &= ~FLAG_PIN;  // PIN off, so any computer can pair again
+        saveSettings();
         Bluefruit.Periph.clearBonds();
-        Serial.println("PIN reset to 123456 and pairings cleared. Restarting.");
+        Serial.println("PIN turned off (reset to 123456) and pairings cleared. Restarting.");
         restartDevice();
       }
       lineLen = 0;

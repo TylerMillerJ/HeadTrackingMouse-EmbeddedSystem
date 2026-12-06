@@ -97,16 +97,22 @@ async function connect() {
     });
     dev.device = device;
     device.addEventListener('gattserverdisconnected', onDisconnected);
-    let server;
-    try {
-      server = await step('1/5 Opening the Bluetooth link', device.gatt.connect());
-    } catch {
-      // Linux sometimes needs a second try when the computer already has the device connected.
-      try { device.gatt.disconnect(); } catch { /* ignore */ }
-      await sleep(1000);
-      server = await step('1/5 Opening the Bluetooth link (2nd try)', device.gatt.connect());
+    // Linux sometimes drops the link right after it opens. Try the whole sequence up to 3 times.
+    let server, svc;
+    for (let attempt = 1; ; attempt++) {
+      const tag = attempt > 1 ? ` (try ${attempt} of 3)` : '';
+      try {
+        server = await step('1/5 Opening the Bluetooth link' + tag, device.gatt.connect());
+        await sleep(300);
+        if (!device.gatt.connected) throw new Error('The link closed right after opening.');
+        svc = await step('2/5 Finding the HeadMouse settings service' + tag, server.getPrimaryService(SVC));
+        break;
+      } catch (err) {
+        if (attempt >= 3) throw err;
+        try { device.gatt.disconnect(); } catch { /* ignore */ }
+        await sleep(1500);
+      }
     }
-    const svc = await step('2/5 Finding the HeadMouse settings service', server.getPrimaryService(SVC));
     dev.ctrl = await step('3/5 Reading the settings layout', svc.getCharacteristic(CTRL));
     dev.stream = await svc.getCharacteristic(STREAM);
     dev.params = await svc.getCharacteristic(PARAMS);

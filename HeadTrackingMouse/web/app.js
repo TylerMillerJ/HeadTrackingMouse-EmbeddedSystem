@@ -70,6 +70,7 @@ function showConnected(on) {
 // Runs one connection step with a time limit, so a stuck step says which one it was.
 async function step(label, promise, ms = 12000) {
   setStatus('busy', `${label}...`);
+  $('statusText').dataset.step = label;
   let timer;
   try {
     return await Promise.race([
@@ -77,6 +78,14 @@ async function step(label, promise, ms = 12000) {
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`"${label}" took longer than ${ms / 1000} s`)), ms); }),
     ]);
   } finally { clearTimeout(timer); }
+}
+
+async function retryOnce(fn) {
+  try { return await fn(); } catch (err) {
+    if (dev.device && !dev.device.gatt.connected) throw err;
+    await sleep(500);
+    return fn();
+  }
 }
 
 async function connect() {
@@ -103,10 +112,18 @@ async function connect() {
     dev.params = await svc.getCharacteristic(PARAMS);
     dev.status = await svc.getCharacteristic(STATUS);
     dev.status.addEventListener('characteristicvaluechanged', (e) => { dev.st = parseStatus(e.target.value); });
-    await step('4/5 Turning on status updates', dev.status.startNotifications());
-    dev.st = parseStatus(await step('4/5 Reading status', dev.status.readValue()));
+    try {
+      await step('4/5 Turning on status updates', dev.status.startNotifications(), 8000);
+      dev.statusNotify = true;
+    } catch (err) {
+      // Not fatal: the page reads the status directly instead.
+      dev.statusNotify = false;
+      console.warn('status notifications failed', err);
+      if (!device.gatt.connected) throw err;
+    }
+    dev.st = parseStatus(await step('4/5 Reading status', retryOnce(() => dev.status.readValue())));
     dev.stream.addEventListener('characteristicvaluechanged', (e) => streamListener && streamListener(e.target.value));
-    await step('5/5 Reading the settings', readParams());
+    await step('5/5 Reading the settings', retryOnce(() => readParams()), 15000);
     let battery = '';
     try {
       const b = await step('Reading battery', server.getPrimaryService('battery_service').then((s) => s.getCharacteristic('battery_level')), 3000);
@@ -125,7 +142,13 @@ async function connect() {
   } catch (err) {
     setStatus('off', 'Not connected. Click Connect and pick HeadMouse.');
     if (err.name !== 'NotFoundError') {
-      log(`Connect failed: ${err.message}\n` +
+      const dropped = dev.device && !dev.device.gatt.connected;
+      log(`Connect failed at: ${$('statusText').dataset.step || '?'}\nError: ${err.name}: ${err.message}\n` +
+        (dropped
+          ? 'The glasses dropped the Bluetooth link during this step. On Linux this usually means the computer still has old pairing keys ' +
+            'that the glasses no longer have. Fix: run "bluetoothctl remove" followed by the HeadMouse address, then pair it again ' +
+            '(bluetoothctl pair, trust, connect), then click Connect here.\n'
+          : '') +
         'On Linux, try: run "bluetoothctl disconnect" followed by the HeadMouse address, then click Connect again. ' +
         'Also check chrome://flags/#enable-experimental-web-platform-features is Enabled. Send this message to Claude if it still fails.');
       try { dev.device && dev.device.gatt.disconnect(); } catch { /* ignore */ }
@@ -170,6 +193,7 @@ async function saveToFlash() {
   await command(CMD.SAVE);
   for (let i = 0; i < 30; i++) {
     await sleep(100);
+    if (!dev.statusNotify) { try { dev.st = parseStatus(await dev.status.readValue()); } catch { /* try again */ } }
     if (dev.st && dev.st.saveResult) return dev.st.saveResult === 1;
   }
   return before === 1;

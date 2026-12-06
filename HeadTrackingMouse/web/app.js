@@ -60,6 +60,7 @@ function setStatus(kind, text) {
 }
 
 function showConnected(on) {
+  $('landing').hidden = on;
   $('connectBtn').hidden = on;
   $('disconnectBtn').hidden = !on;
   $('calCard').hidden = !on;
@@ -143,7 +144,7 @@ async function connect() {
       log(`This page needs firmware ${MIN_FIRMWARE.join('.')} or newer. Run the update command, then connect again.`);
     }
   } catch (err) {
-    setStatus('off', 'Not connected. Click Connect and pick HeadMouse.');
+    setStatus('off', 'Not connected');
     if (err.name !== 'NotFoundError') {
       const dropped = dev.device && !dev.device.gatt.connected;
       log(`Connect failed at: ${$('statusText').dataset.step || '?'}\nError: ${err.name}: ${err.message}\n` +
@@ -646,6 +647,53 @@ async function toggleCheck() {
     $('checkOut').textContent = text;
   };
 }
+
+// ---------------------------------------------------------------- home page demo
+// Top view: a head turns left and right; the line from the nose hits a flat screen.
+function startDemo() {
+  const c = $('demo');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const W = c.width, H = c.height, headX = W / 2, headY = H - 40, screenY = 40, dist = headY - screenY;
+  const half = W / 2 - 50;
+  function frame(t) {
+    if (!$('landing').hidden) {
+      const ang = 0.62 * Math.sin(t / 1400);               // head turn, radians
+      const x = headX + dist * Math.tan(ang);
+      ctx.clearRect(0, 0, W, H);
+      // screen
+      ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(headX - half, screenY); ctx.lineTo(headX + half, screenY); ctx.stroke();
+      // tick marks every 10 degrees of head turn
+      ctx.fillStyle = '#475569';
+      for (let d = -30; d <= 30; d += 10) {
+        const tx = headX + dist * Math.tan(d * DEG);
+        ctx.fillRect(tx - 1, screenY + 8, 2, 10);
+        ctx.font = '12px system-ui'; ctx.textAlign = 'center'; ctx.fillStyle = '#94a3b8';
+        ctx.fillText(`${d}°`, tx, screenY + 32);
+      }
+      // ray
+      ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.moveTo(headX, headY); ctx.lineTo(Math.max(headX - half, Math.min(headX + half, x)), screenY); ctx.stroke();
+      ctx.setLineDash([]);
+      // cursor
+      if (Math.abs(x - headX) <= half) {
+        ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(x, screenY, 9, 0, 2 * Math.PI); ctx.fill();
+      }
+      // head (top view) with nose and the sensor
+      ctx.save(); ctx.translate(headX, headY); ctx.rotate(ang);
+      ctx.fillStyle = '#f2c29f'; ctx.beginPath(); ctx.ellipse(0, 0, 26, 30, 0, 0, 2 * Math.PI); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(-6, -28); ctx.lineTo(0, -40); ctx.lineTo(6, -28); ctx.fill();
+      ctx.fillStyle = '#2563eb'; ctx.fillRect(22, -10, 8, 14);
+      ctx.restore();
+      ctx.fillStyle = '#e2e8f0'; ctx.font = '14px system-ui'; ctx.textAlign = 'left';
+      ctx.fillText(`head turned ${(ang / DEG).toFixed(0)}°`, 16, H - 16);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+startDemo();
 
 // ---------------------------------------------------------------- wire up
 if (!navigator.bluetooth) {

@@ -8,27 +8,80 @@
   <link rel="icon" href="data:,">
 </head>
 <body>
-  <main id="home">
-    <h1>HeadMouse</h1>
+  <header class="topbar">
+    <div class="brand">HeadMouse</div>
+    <div class="status-row">
+      <span id="statusDot" class="dot off"></span>
+      <span id="statusText">Not connected</span>
+    </div>
+    <button id="disconnectBtn" hidden>Disconnect</button>
+  </header>
 
+  <main id="home">
     <section id="unsupported" class="card warn" hidden>
       <h2>This browser can't talk to Bluetooth devices</h2>
       <p>Open this page in <b>Chrome</b> or <b>Edge</b> on a computer (Windows, macOS, Linux or ChromeOS).
          Firefox and Safari don't support Web Bluetooth.</p>
     </section>
 
-    <section class="card">
-      <div class="status-row">
-        <span id="statusDot" class="dot off"></span>
-        <span id="statusText">Not connected. Click Connect and pick HeadMouse.</span>
+    <section id="landing">
+      <div class="hero">
+        <svg class="hero-art" viewBox="0 0 320 300" role="img" aria-label="A small mouse sitting on top of a person's head, steering">
+          <!-- original drawing for this project -->
+          <defs>
+            <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e0ecff"/><stop offset="1" stop-color="#f4f7fd"/></linearGradient>
+          </defs>
+          <rect x="0" y="0" width="320" height="300" rx="24" fill="url(#bg)"/>
+          <!-- shoulders and neck -->
+          <path d="M60 300 C70 245 110 228 160 228 C210 228 250 245 260 300 Z" fill="#3b4a6b"/>
+          <rect x="140" y="200" width="40" height="36" rx="12" fill="#e9b48f"/>
+          <!-- head -->
+          <ellipse cx="160" cy="160" rx="62" ry="70" fill="#f2c29f"/>
+          <path d="M98 150 C96 100 130 84 160 84 C192 84 224 100 222 150 C214 122 196 110 160 110 C126 110 106 122 98 150 Z" fill="#5a3d2b"/>
+          <!-- glasses with the HeadMouse box on the arm -->
+          <circle cx="137" cy="162" r="17" fill="#ffffff" fill-opacity="0.5" stroke="#1d2330" stroke-width="4"/>
+          <circle cx="183" cy="162" r="17" fill="#ffffff" fill-opacity="0.5" stroke="#1d2330" stroke-width="4"/>
+          <path d="M154 162 H166" stroke="#1d2330" stroke-width="4"/>
+          <path d="M120 160 L100 156" stroke="#1d2330" stroke-width="4"/>
+          <rect x="88" y="149" width="16" height="12" rx="3" fill="#2563eb"/>
+          <circle cx="137" cy="164" r="4" fill="#1d2330"/>
+          <circle cx="183" cy="164" r="4" fill="#1d2330"/>
+          <path d="M146 196 Q160 206 174 196" stroke="#a0634a" stroke-width="4" fill="none" stroke-linecap="round"/>
+          <!-- mouse on top of the head -->
+          <path d="M196 86 C232 80 250 60 244 44" stroke="#8a8f99" stroke-width="4" fill="none" stroke-linecap="round"/>
+          <ellipse cx="170" cy="78" rx="34" ry="22" fill="#b7bcc6"/>
+          <circle cx="140" cy="58" r="20" fill="#c5c9d2"/>
+          <circle cx="128" cy="38" r="12" fill="#c5c9d2"/>
+          <circle cx="128" cy="38" r="7" fill="#f3b6c2"/>
+          <circle cx="152" cy="38" r="12" fill="#c5c9d2"/>
+          <circle cx="152" cy="38" r="7" fill="#f3b6c2"/>
+          <circle cx="133" cy="58" r="3" fill="#1d2330"/>
+          <circle cx="147" cy="58" r="3" fill="#1d2330"/>
+          <circle cx="140" cy="67" r="3.5" fill="#f08aa0"/>
+          <path d="M126 68 L110 64 M126 71 L110 73 M154 68 L170 64 M154 71 L170 73" stroke="#6b7080" stroke-width="1.5"/>
+          <!-- paws holding a strand of hair like a steering line -->
+          <path d="M150 84 Q160 96 156 106" stroke="#5a3d2b" stroke-width="3" fill="none"/>
+          <circle cx="150" cy="84" r="5" fill="#c5c9d2"/>
+        </svg>
+        <div class="hero-text">
+          <h1>Move the cursor with your head</h1>
+          <p>HeadMouse is a small sensor on your glasses that works as a Bluetooth mouse. Point your nose at a spot on the
+             screen and the cursor goes there. Your normal mouse keeps working at the same time.</p>
+          <p>This page connects to the glasses to <b>calibrate</b> them to how you move and to change their settings.
+             Everything is saved on the glasses, so nothing has to stay open afterwards.</p>
+          <button id="connectBtn" class="primary big">Connect</button>
+          <p class="hint">Click Connect, pick <b>HeadMouse</b> in the list, and click Pair. Use Chrome or Edge.
+             On Linux, pair it once in your Bluetooth settings first.</p>
+        </div>
       </div>
-      <div class="buttons">
-        <button id="connectBtn" class="primary">Connect</button>
-        <button id="disconnectBtn" hidden>Disconnect</button>
+
+      <div class="card demo">
+        <h2>How it points</h2>
+        <p class="hint">Seen from above: your head turns, and a straight line from your nose hits the screen. The same head turn
+           moves the cursor farther near the edges than near the center, so calibration measures where <i>you</i> think
+           the edges are.</p>
+        <canvas id="demo" width="640" height="260"></canvas>
       </div>
-      <p class="hint">This page does not need HeadMouse to be connected as a mouse. Just click Connect and pick HeadMouse.
-         On Linux it works best if the mouse connection is off first: run <code>bluetoothctl disconnect</code> followed by the
-         HeadMouse address, then click Connect. The page only changes settings; nothing needs to stay open after you save.</p>
     </section>
 
     <section id="calCard" class="card" hidden>
